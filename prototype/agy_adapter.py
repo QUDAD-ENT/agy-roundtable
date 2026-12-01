@@ -30,7 +30,7 @@ from codex_adapter import (
     kill_process_tree,
     resolve_idle_timeout,
 )
-from context_engine import classify_turn_error
+from context_engine import classify_turn_error, get_model_adaptation_profile
 
 
 EFFORT_SUFFIX_RE = re.compile(r"^(.*)-(low|medium|high|xhigh|max)$")
@@ -68,6 +68,11 @@ class AgyAdapter:
                 with open(self.cache_file, "r", encoding="utf-8") as f:
                     disk_caps = json.load(f)
                 if disk_caps.get("models") and (time.time() - disk_caps.get("cli", {}).get("probed_at", 0) < 7200):
+                    for dm in disk_caps["models"]:
+                        if isinstance(dm, dict) and dm.get("slug"):
+                            prof = get_model_adaptation_profile(dm["slug"], client="antigravity")
+                            dm["context_window"] = prof["window_tokens"]
+                            dm["model_profile"] = prof
                     self._cached_caps = disk_caps
                     return self._cached_caps
             except Exception:
@@ -149,6 +154,9 @@ class AgyAdapter:
             effs = sorted(entry["supported_reasoning_efforts"], key=lambda x: EFFORT_ORDER.get(x, 99))
             entry["supported_reasoning_efforts"] = effs
             entry["default_reasoning_effort"] = "medium" if "medium" in effs else effs[0]
+            prof = get_model_adaptation_profile(entry["slug"], client="antigravity")
+            entry["context_window"] = prof["window_tokens"]
+            entry["model_profile"] = prof
             models_list.append(entry)
 
         self._cached_caps = {
@@ -502,6 +510,7 @@ class AgyAdapter:
         elif agy_project_id:
             argv.extend(["--project", agy_project_id])
 
+        turn_start_mono = time.monotonic()
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
@@ -706,15 +715,25 @@ class AgyAdapter:
                     if not usage_info.get("internal_api_calls"):
                         usage_info["internal_api_calls"] = max(1, 1 + eff_agy_batches)
                     usage_info["tool_items_completed"] = agy_tool_events
+                    # v5.8.1 P0-1: Antigravity `--resume` reports cumulative conversation totals in `result.usage`
+                    if session_id and (usage_info.get("input_tokens") is not None or usage_info.get("output_tokens") is not None):
+                        usage_info["usage_is_cumulative_session"] = True
                     status_str = str(r_obj.get("status", "")).upper()
                     if status_str == "SUCCESS":
                         turn_completed = True
                         final_response = (r_obj.get("response") or streamed_text).strip()
+                        # v5.7.3 P2: Measure THIS turn's real wall-clock duration instead of agy's cumulative
+                        # conversation duration_seconds (which includes idle minutes between R1 and resumed R2!).
+                        real_turn_sec = round(max(0.0, time.monotonic() - turn_start_mono), 1)
+                        reported_dur = round(float(r_obj.get("duration_seconds") or 0.0), 1)
+                        display_sec = real_turn_sec if (session_id or real_turn_sec >= 0.2) else reported_dur
+                        accepted_final["turn_duration_seconds"] = display_sec
+                        usage_info["turn_duration_seconds"] = display_sec
                         if on_event:
                             on_event({
                                 "type": "agy.completed",
                                 "session_id": res_session_id,
-                                "summary": f"轮次完成 (耗时 {round(r_obj.get('duration_seconds', 0), 1)}s)",
+                                "summary": f"轮次完成 (耗时 {display_sec}s)",
                                 "ts": time.time(),
                             })
                     else:
@@ -734,8 +753,6 @@ class AgyAdapter:
         if meta.get("watchdog_timed_out"):
             turn_completed = False
             stream_error = f"watchdog_idle_timeout: 连续 {int(idle_timeout_sec)} 秒无流式响应，已自动中断保护"
-        elif not stream_error and exit_code != 0 and stderr_lines:
-            stream_error = "\n".join(stderr_lines[-5:])
 
         # Never allow a 0-char blank response ('jetski: no output produced') to masquerade as succeeded!
         if turn_completed and not final_response.strip():
@@ -743,8 +760,24 @@ class AgyAdapter:
             stderr_tail = "\n".join(stderr_lines[-3:])
             stream_error = stream_error or (f"模型未产生任何文本输出: {stderr_tail}" if stderr_tail else "模型未产生任何文本输出 (empty response)")
 
+        # v5.7.3 P0-A mirror guard for agy.exe: never discard a completed SUCCESS result on benign teardown exit!
+        benign_post_turn_exit = (
+            exit_code != 0
+            and turn_completed
+            and bool(final_response.strip())
+            and not aborted
+            and not meta.get("watchdog_timed_out")
+            and not stream_error
+            and not session_missing["value"]
+        )
+        eff_exit_code = 0 if benign_post_turn_exit else exit_code
+        if not stream_error and eff_exit_code != 0 and stderr_lines:
+            stream_error = "\n".join(stderr_lines[-5:])
+
         accepted_final["session_id"] = res_session_id
-        succeeded_now = (not aborted) and exit_code == 0 and turn_completed
+        if benign_post_turn_exit:
+            accepted_final["post_turn_exit_code"] = exit_code
+        succeeded_now = (not aborted) and eff_exit_code == 0 and turn_completed
         err_kind: Optional[str] = None
         if not succeeded_now and not aborted:
             err_kind, _sig = classify_turn_error(stream_error, stderr_lines, events)
@@ -768,7 +801,7 @@ class AgyAdapter:
             session_id=res_session_id,
             response_text=final_response,
             partial_text=streamed_text.strip(),
-            exit_code=exit_code,
+            exit_code=eff_exit_code,
             raw_events=events,
             stderr_lines=stderr_lines,
             error=stream_error,

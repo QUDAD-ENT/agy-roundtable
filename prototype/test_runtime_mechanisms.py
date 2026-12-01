@@ -2691,7 +2691,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
                     return CodexExecutionResult(
                         session_id="sess-aging-1", response_text="第一轮已完成核心计算 p_adj=0.0042",
                         partial_text="", exit_code=0, turn_completed=True,
-                        usage={"input_tokens": 210000, "cached_input_tokens": 115000, "output_tokens": 1500},
+                        usage={"input_tokens": 375000, "cached_input_tokens": 210000, "output_tokens": 1500},
                         requested_config=kwargs["requested_config"], accepted_config=kwargs["accepted_config"],
                     )
                 return CodexExecutionResult(
@@ -2794,7 +2794,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
             )
             t_ro_1 = _wait_task(t_ro["id"])
             self.assertEqual(t_ro_1["status"], "succeeded")
-            self.assertEqual(t_ro_1["context_stats"]["total_input_tokens"], 210000)
+            self.assertEqual(t_ro_1["context_stats"]["total_input_tokens"], 375000)
             self.assertEqual(t_ro_1["context_stats"]["usage_source"], "cli_reported")
             self.assertGreater(t_ro_1["context_stats"]["cache_hit_ratio"], 0.5)
             # Trigger followup on same step (reusing worker_session_id="sess-aging-1") -> MUST proactively roll over to session_id=None!
@@ -2968,7 +2968,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
         self.assertLess(u_multi["peak_context_tokens"], 60_000)
         need_ro_multi, _ = ce.should_proactive_rollover(
             {"turns": 2, "last_input_tokens": 210_000, "last_peak_context_tokens": u_multi["peak_context_tokens"], "estimated_cumulative_tokens": u_multi["peak_context_tokens"]},
-            "gpt-6.2-sol",
+            "gpt-6.2-astra",
             est_next_tokens=2000,
             cfg=ce.ContextBudgetConfig(),
         )
@@ -2982,7 +2982,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
         self.assertEqual(u_single["peak_context_tokens"], 210_000)
         need_ro_single, _ = ce.should_proactive_rollover(
             {"turns": 2, "last_input_tokens": 210_000, "last_peak_context_tokens": 210_000, "estimated_cumulative_tokens": 210_000},
-            "gpt-6.2-sol",
+            "gpt-6.2-astra",
             est_next_tokens=2000,
             cfg=ce.ContextBudgetConfig(),
         )
@@ -3905,7 +3905,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
             cfg=ce.ContextBudgetConfig(),
             step_type="synthesis",
         )
-        self.assertEqual(plan_auto["budget_chars"], 96_000)
+        self.assertEqual(plan_auto["budget_chars"], 115_000)
         self.assertEqual(plan_auto["omitted_refs"], [])
         for i in range(4):
             self.assertIn(f"SPEAKER_{i}_HEAD_ANCHOR", plan_auto["prompt"])
@@ -3939,7 +3939,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
         u_nested = ce.normalize_usage(
             {"input_tokens": 5_000_000, "output_tokens": 20_000, "prompt_tokens_details": {"cached_tokens": 4_500_000}},
             internal_api_calls=2,
-            model_slug="gpt-6.2-sol",
+            model_slug="gpt-6.2-astra",
         )
         self.assertEqual(u_nested["cached_input_tokens"], 4_500_000)
         self.assertAlmostEqual(u_nested["cache_hit_ratio"], 0.9, places=2)
@@ -4221,7 +4221,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
             cfg=ce.ContextBudgetConfig(),
             step_type="discussion",
         )
-        self.assertEqual(plan_gpt["budget_chars"], 72_000)
+        self.assertEqual(plan_gpt["budget_chars"], 76_000)
         self.assertNotIn("按公平配额压缩", plan_gpt["prompt"])
         self.assertIn(huge_20k, plan_gpt["prompt"], "20K peer speech inside 72K budget MUST NOT be clipped at 14K!")
         self.assertIn("CONFIRMED_REPLY_R1", plan_gpt["prompt"])
@@ -4355,6 +4355,7 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
         """
         import inspect
         import io
+        import threading
         from unittest import mock
         import agy_adapter as aa
 
@@ -4439,6 +4440,820 @@ class TestTeamRuntimeMechanisms(unittest.TestCase):
             self.assertNotIn("--new-project", av, f"Attempt {idx_a + 1} MUST NOT pass --new-project: {av}")
             self.assertIn("--add-dir", av, f"Attempt {idx_a + 1} MUST pass --add-dir for workspace access: {av}")
             self.assertIn(os.path.normpath(os.path.abspath(proj_dir)), av)
+
+    def test_38_v573_post_turn_exit_guard_parallel_status_web_search_calls_agy_dur_and_synthesis_verbatim(self) -> None:
+        """Verify v5.7.3 hardening across P0-A, P0-B, P1, P2, and P3:
+        1. P0-A: Benign post-`turn.completed` (Codex) & post-`SUCCESS` (AGY) exit_code=1 preserves completed output
+           while genuine failures (without turn.completed / with turn.failed) remain fail-closed!
+        2. P0-B: Parallel-stage failure keeps task status `running` while sibling step is still in-flight (freezing
+           new pending dispatches), then cleanly settles to `failed` once the in-flight sibling finishes.
+        3. P1: Codex `web_search` overlapping `command_execution` no longer swallows command waves or undercounts
+           server-side search passes -> eliminates false 90% peak clamp on R2/R3!
+        4. P2: Resumed Antigravity turns log real single-turn duration rather than cumulative multi-round duration.
+        5. P3: Synthesis under L0 with generous spare budget passes R1+R2 verbatim (bypassing automatic snapshot),
+           while still strictly respecting explicit `manual_compact` snapshots.
+        """
+        import io
+        import threading
+        from unittest import mock
+        import agy_adapter as aa
+        import codex_adapter as ca
+        import context_engine as ce
+
+        class _FakeProc:
+            def __init__(self, pid: int, stdout_lines: List[str], stderr_lines: List[str], rc: int):
+                self.pid = pid
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO("\n".join(stdout_lines) + ("\n" if stdout_lines else ""))
+                self.stderr = io.StringIO("\n".join(stderr_lines) + ("\n" if stderr_lines else ""))
+                self._rc = rc
+                self._done = False
+
+            def poll(self):
+                return self._rc if self._done else None
+
+            def wait(self):
+                self._done = True
+                return self._rc
+
+        proj_dir = os.path.join(self.tmp_dir, f"v573_hardening_{time.time_ns()}")
+        os.makedirs(proj_dir, exist_ok=True)
+
+        # --- 1. P0-A: Codex benign exit_code=1 AFTER turn.completed -> SUCCEEDED (no discarded 8.5K speech!) ---
+        codex_adp = ca.CodexAdapter()
+        speech_8557 = "COMPLETED_R1_SPEECH_HEAD " + ("论" * 8510) + " COMPLETED_R1_SPEECH_TAIL"
+        ok_lines = [
+            json.dumps({"type": "thread.started", "thread_id": "codex-p0a-ok"}),
+            json.dumps({"type": "turn.started"}),
+            json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": speech_8557}}),
+            json.dumps({"type": "turn.completed", "usage": {"input_tokens": 494007, "cached_input_tokens": 448768, "output_tokens": 8259}}),
+        ]
+        with mock.patch.object(codex_adp, "validate_model_effort", return_value=(True, None, {"client": "codex", "model": "gpt-6.2-astra", "reasoning_effort": "high"})), \
+             mock.patch.object(ca.subprocess, "Popen", return_value=_FakeProc(91001, ok_lines, ["ERROR codex_models_manager: request timed out"], rc=1)):
+            res_ok = codex_adp.execute_turn(prompt="blind r1", cwd=proj_dir, sandbox="read-only", model="gpt-6.2-astra", reasoning_effort="high")
+        self.assertEqual(res_ok.final_status, "succeeded", f"Completed Codex speech MUST NOT be discarded on teardown exit=1: {res_ok.error}")
+        self.assertEqual(res_ok.exit_code, 0)
+        self.assertEqual(res_ok.accepted_config.get("post_turn_exit_code"), 1)
+        self.assertEqual(res_ok.response_text, speech_8557)
+
+        # Fail-closed check: exit_code=1 WITHOUT turn.completed MUST still fail!
+        bad_lines = [
+            json.dumps({"type": "thread.started", "thread_id": "codex-p0a-bad"}),
+            json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "partial"}}),
+        ]
+        with mock.patch.object(codex_adp, "validate_model_effort", return_value=(True, None, {"client": "codex", "model": "gpt-6.2-astra", "reasoning_effort": "high"})), \
+             mock.patch.object(ca.subprocess, "Popen", return_value=_FakeProc(91002, bad_lines, ["fatal crash"], rc=1)):
+            res_bad = codex_adp.execute_turn(prompt="blind r1", cwd=proj_dir, sandbox="read-only", model="gpt-6.2-astra", reasoning_effort="high", max_transient_retries=0)
+        self.assertEqual(res_bad.final_status, "failed")
+
+        # --- 1b & 4. P0-A (AGY mirror) + P2 (AGY resumed single-turn real duration, NOT cumulative 1090.5s!) ---
+        agy_adp = aa.AgyAdapter()
+        agy_events_captured: List[Dict[str, Any]] = []
+        agy_lines = [
+            json.dumps({"event": "init", "conversation_id": "agy-hot-r1", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "agy-hot-r1",
+                    "status": "SUCCESS",
+                    "response": "AGY_RESUMED_R2_OK",
+                    "duration_seconds": 1090.5,  # Cumulative time since R1 created!
+                    "usage": {"input_tokens": 151049, "output_tokens": 12000},
+                },
+            }),
+        ]
+        fake_agy_caps = {
+            "cli": {"installed": True, "binary": "agy.exe", "cli_version": "agy 1.5.10", "logged_in": True},
+            "models": [{
+                "slug": "gemini-4-neon",
+                "display_name": "Gemini 4 Neon",
+                "supported_reasoning_efforts": ["high"],
+                "default_reasoning_effort": "high",
+                "variants": {"high": "gemini-4-neon-high"},
+            }],
+        }
+        with mock.patch.object(agy_adp, "discover_capabilities", return_value=fake_agy_caps), \
+             mock.patch.object(aa.subprocess, "Popen", return_value=_FakeProc(91003, agy_lines, ["benign teardown"], rc=1)):
+            res_agy = agy_adp.execute_turn(
+                prompt="r2 delta",
+                session_id="agy-hot-r1",
+                model="gemini-4-neon",
+                reasoning_effort="high",
+                cwd=proj_dir,
+                sandbox="read-only",
+                on_event=lambda ev: agy_events_captured.append(ev),
+            )
+        self.assertEqual(res_agy.final_status, "succeeded")
+        self.assertEqual(res_agy.accepted_config.get("post_turn_exit_code"), 1)
+        self.assertLess(float(res_agy.accepted_config.get("turn_duration_seconds", 999)), 10.0)
+        comp_ev = next(e for e in agy_events_captured if e.get("type") == "agy.completed")
+        self.assertNotIn("1090.5", comp_ev["summary"], f"Resumed AGY turn must report real turn elapsed, not cumulative 1090.5s: {comp_ev}")
+
+        # --- 3. P1: Codex overlapping web_search + command_execution telemetry calibration ---
+        ws_events: List[Dict[str, Any]] = [{"type": "turn.started"}]
+        ws_ts: List[float] = [0.0]
+        t0 = 1.0
+        # 4 waves where long-running web_search overlaps local command_execution + 2 standalone web_search waves
+        for w in range(4):
+            ws_events.append({"type": "item.started", "item": {"id": f"ws_{w}_a", "type": "web_search"}}); ws_ts.append(t0)
+            ws_events.append({"type": "item.started", "item": {"id": f"ws_{w}_b", "type": "web_search"}}); ws_ts.append(t0 + 0.01)
+            ws_events.append({"type": "item.started", "item": {"id": f"cmd_{w}", "type": "command_execution"}}); ws_ts.append(t0 + 0.02)
+            ws_events.append({"type": "item.completed", "item": {"id": f"cmd_{w}", "type": "command_execution"}}); ws_ts.append(t0 + 0.40)
+            ws_events.append({"type": "item.completed", "item": {"id": f"ws_{w}_a", "type": "web_search"}}); ws_ts.append(t0 + 5.5)
+            ws_events.append({"type": "item.completed", "item": {"id": f"ws_{w}_b", "type": "web_search"}}); ws_ts.append(t0 + 5.6)
+            t0 += 12.0
+        for sw in range(2):
+            ws_events.append({"type": "item.started", "item": {"id": f"ws_solo_{sw}", "type": "web_search"}}); ws_ts.append(t0)
+            ws_events.append({"type": "item.completed", "item": {"id": f"ws_solo_{sw}", "type": "web_search"}}); ws_ts.append(t0 + 4.0)
+            t0 += 10.0
+        ws_events.append({"type": "item.completed", "item": {"id": "final_m", "type": "agent_message", "text": "ok"}}); ws_ts.append(t0 + 2.0)
+
+        ws_calls, ws_items = ca.count_codex_logical_api_calls(ws_events, ws_ts)
+        self.assertGreaterEqual(ws_calls, 14, f"4 local waves + 10 web_search items + 2 standalone waves must yield >=14 calls, got {ws_calls}")
+        self.assertEqual(ws_items, 14)
+        u_r2 = ce.normalize_usage(
+            {"input_tokens": 1_895_506, "cached_input_tokens": 1_738_624, "output_tokens": 22_059, "internal_api_calls": ws_calls},
+            model_slug="gpt-6.2-sol",
+        )
+        self.assertFalse(u_r2["peak_clamped"], f"R2 web_search Codex turn must NOT falsely clamp at 90%: {u_r2}")
+        self.assertLess(u_r2["peak_context_tokens"], 165_000)
+
+        # --- 5. P3: Synthesis spare-budget verbatim R1+R2 pass-through vs manual_compact respect ---
+        bs = ce.BlobStore("TASK-V573-SYN")
+        r1_r2_msgs = [
+            {"id": "M-GOAL", "sender_id": "user", "sender_name": "负责人", "kind": "user_goal", "round_label": "任务发起", "content": "请给出最终预算方案"},
+            {"id": "M-R1-0", "sender_id": "p0", "sender_name": "P0", "kind": "speech", "round_label": "第 1 轮", "content": "R1_BUDGET_29_71_WAN " + ("一" * 8000)},
+            {"id": "M-R1-1", "sender_id": "p1", "sender_name": "P1", "kind": "speech", "round_label": "第 1 轮", "content": "R1_DEVICE_PLAN " + ("二" * 8000)},
+            {"id": "M-R2-0", "sender_id": "p0", "sender_name": "P0", "kind": "speech", "round_label": "第 2 轮", "content": "R2_CONSENSUS_32_WAN " + ("三" * 6000)},
+            {"id": "M-R2-1", "sender_id": "p1", "sender_name": "P1", "kind": "speech", "round_label": "第 2 轮", "content": "R2_AUDIT_OK " + ("四" * 6000)},
+        ]
+        auto_snap = [{"stage_index": 1, "visibility_scope": "stage_1_all", "rendered_md": "【Stage 1 自动卡】摘要", "event_ids": ["M-GOAL", "M-R1-0", "M-R1-1"]}]
+        plan_p3 = ce.compile_turn_prompt(
+            zone_a_blocks=["Zone A"],
+            zone_b_static_blocks=["Goal"],
+            sealed_snapshots=auto_snap,
+            visible_msgs=r1_r2_msgs,
+            is_blind_r1=False,
+            current_stage_index=3,
+            step_prompt_block="终稿拍板",
+            handoff_block="",
+            protocol_blocks=[],
+            room_md_path="room.md",
+            blob_store=bs,
+            session_id=None,
+            session_metric=None,
+            model_slug="gemini-4-neon",
+            cfg=ce.ContextBudgetConfig(),
+            step_type="synthesis",
+        )
+        self.assertEqual(plan_p3["used_snapshots"], 0, "Spare 96K synthesis budget should bypass automatic Stage 1 fold and deliver R1+R2 verbatim!")
+        self.assertIn("无需再 read_file 翻读纪要文件", plan_p3["prompt"])
+        self.assertIn("R1_BUDGET_29_71_WAN", plan_p3["prompt"])
+        self.assertIn("R2_CONSENSUS_32_WAN", plan_p3["prompt"])
+        self.assertNotIn("按公平配额压缩", plan_p3["prompt"])
+
+        # Explicit manual_compact snapshot MUST still be respected!
+        manual_snap = [{"stage_index": 1, "visibility_scope": "manual_compact", "rendered_md": "【手动封存状态卡_MUST_KEEP】", "event_ids": ["M-R1-0", "M-R1-1"]}]
+        plan_manual = ce.compile_turn_prompt(
+            zone_a_blocks=["Zone A"],
+            zone_b_static_blocks=["Goal"],
+            sealed_snapshots=manual_snap,
+            visible_msgs=r1_r2_msgs,
+            is_blind_r1=False,
+            current_stage_index=3,
+            step_prompt_block="终稿拍板",
+            handoff_block="",
+            protocol_blocks=[],
+            room_md_path="room.md",
+            blob_store=bs,
+            session_id=None,
+            session_metric=None,
+            model_slug="gemini-4-neon",
+            cfg=ce.ContextBudgetConfig(),
+            step_type="synthesis",
+        )
+        self.assertEqual(plan_manual["used_snapshots"], 1)
+        self.assertIn("手动封存状态卡_MUST_KEEP", plan_manual["prompt"])
+
+        # --- 2. P0-B: Parallel stage guard keeps task `running` until slow in-flight sibling settles ---
+        step0_release = threading.Event()
+        step1_failed_ev = threading.Event()
+
+        def p0b_runner(prompt, session_id, **kwargs):
+            if "STEP_FAST_FAIL" in prompt:
+                time.sleep(0.05)
+                return CodexExecutionResult(
+                    session_id="s-fail", response_text="", partial_text="", exit_code=1, turn_completed=False,
+                    error="simulated fatal error", requested_config=kwargs["requested_config"], accepted_config=kwargs["accepted_config"],
+                )
+            if "STEP_SLOW_OK" in prompt:
+                step0_release.wait(timeout=4.0)
+                return CodexExecutionResult(
+                    session_id="s-slow", response_text="SLOW_SIBLING_COMPLETED", partial_text="", exit_code=0, turn_completed=True,
+                    requested_config=kwargs["requested_config"], accepted_config=kwargs["accepted_config"],
+                )
+            return CodexExecutionResult(
+                session_id="s-other", response_text="OK", partial_text="", exit_code=0, turn_completed=True,
+                requested_config=kwargs["requested_config"], accepted_config=kwargs["accepted_config"],
+            )
+
+        orch = TeamOrchestrator(
+            state_file=self.state_path,
+            adapter=CodexAdapter(runner_override=p0b_runner),
+            agy_adapter=AgyAdapter(runner_override=p0b_runner),
+            auto_start_scheduler=True,
+        )
+        try:
+            orch.switch_project(proj_dir)
+            orch.update_binding(max_concurrency=4)
+            tk = orch.create_task(
+                title="P0-B并行状态守卫",
+                goal="验证并行一步失败时不提前将整任务置failed",
+                dispatch_mode="coordinator_plan",
+                execution_mode=None,
+                sandbox="read-only",
+                steps=[
+                    {"title": "慢速并行节点", "step_type": "discussion", "stage_index": 1, "member_id": "codex_author", "prompt": "STEP_SLOW_OK", "depends_on": [], "read_only": True, "sandbox": "read-only"},
+                    {"title": "快速失败节点", "step_type": "discussion", "stage_index": 1, "member_id": "codex_reviewer", "prompt": "STEP_FAST_FAIL", "depends_on": [], "read_only": True, "sandbox": "read-only"},
+                    {"title": "后续汇总节点", "step_type": "synthesis", "stage_index": 2, "member_id": "agy_gemini", "prompt": "STEP_SYN", "depends_on": [0, 1], "read_only": True, "sandbox": "read-only"},
+                ],
+            )
+            # Wait until Step 1 has failed while Step 0 is still blocked on step0_release
+            dl = time.time() + 6.0
+            mid_tk = tk
+            while time.time() < dl:
+                mid_tk = next(x for x in orch.store.snapshot()["tasks"] if x["id"] == tk["id"])
+                if mid_tk["steps"][1]["status"] == "failed" and mid_tk["steps"][0]["status"] == "running":
+                    step1_failed_ev.set()
+                    break
+                time.sleep(0.03)
+            self.assertTrue(step1_failed_ev.is_set(), f"Step 1 should fail while Step 0 is still running: {[s['status'] for s in mid_tk['steps']]}")
+            self.assertEqual(mid_tk["status"], "running", "Task MUST remain `running` while parallel sibling Step 0 is still executing!")
+            self.assertEqual(mid_tk["steps"][2]["status"], "pending")
+
+            # Now release Step 0 -> once Step 0 finishes, task settles cleanly to `failed`!
+            step0_release.set()
+            dl2 = time.time() + 6.0
+            end_tk = mid_tk
+            while time.time() < dl2:
+                end_tk = next(x for x in orch.store.snapshot()["tasks"] if x["id"] == tk["id"])
+                if end_tk["steps"][0]["status"] == "succeeded" and end_tk["status"] == "failed":
+                    break
+                time.sleep(0.03)
+            self.assertEqual(end_tk["steps"][0]["status"], "succeeded")
+            self.assertEqual(end_tk["steps"][1]["status"], "failed")
+            self.assertEqual(end_tk["status"], "failed")
+            self.assertIn("simulated fatal error", str(end_tk.get("blocking_reason") or ""))
+        finally:
+            step0_release.set()
+            orch.stop_scheduler()
+
+    def test_39_v580_dynamic_model_auto_adaptation_windows_budgets_effort_session_and_dialect(self) -> None:
+        """Verify v5.8.0 Dynamic Model Auto-Adaptation Engine across switching & future unknown models:
+        1. Live dynamic registration (`register_model_windows`) immediately adapts future models (e.g. `gpt-7-nova` 750K).
+        2. Continuous multi-tier budgets adapt across 1M / 500K / 272K / 200K (Claude 60K!) / 128K / 64K windows,
+           and 115K 1M Gemini synthesis passes 82K R1+R2 100% verbatim without reading external room files!
+        3. Switching model in `switch_member_config` (even within the same CLI client!) auto-clamps unsupported
+           `reasoning_effort` (e.g. xhigh -> high on Claude Opus 5.5, or -> default on Orchestrator), resets stale
+           `session_id`, clears pending step `worker_session_id`, and syncs parenthesized model tag in display name.
+        4. `mode='next_round'` pending_config also resets stale session & pending steps on same-client model switch.
+        5. `_build_model_family_tuning` dynamically adapts and self-names for all current & future model families.
+        """
+        from unittest import mock
+        import context_engine as ce
+        import team_runtime as tr
+
+        # --- 1. Live dynamic registration of a brand-new future model (`gpt-7-nova`, 750K) ---
+        ce.register_model_windows({"gpt-7-nova": 750_000})
+        win_nova, src_nova = ce.get_model_context_window("gpt-7-nova")
+        self.assertEqual(win_nova, 750_000)
+        self.assertEqual(src_nova, "live_cli_metadata")
+        prof_nova = ce.get_model_adaptation_profile("gpt-7-nova", client="codex")
+        self.assertEqual(prof_nova["l0_synthesis_budget"], 96_000)
+        self.assertEqual(prof_nova["l0_discussion_budget"], 76_000)
+
+        # --- 2. Continuous multi-tier adaptation across 1M / 500K / 272K / 200K / 128K / 64K ---
+        p_1m = ce.get_model_adaptation_profile("gemini-4-neon", client="antigravity")
+        p_500k = ce.get_model_adaptation_profile("gpt-6.2-sol", client="codex")
+        p_272k = ce.get_model_adaptation_profile("gpt-6.2-astra", client="codex")
+        p_200k = ce.get_model_adaptation_profile("claude-opus-5-5", client="antigravity")
+        p_128k = ce.get_model_adaptation_profile("gpt-oss-120b", client="antigravity")
+        p_64k = ce.get_model_adaptation_profile("tiny-custom-64k", client="codex")
+
+        self.assertEqual((p_1m["window_tokens"], p_1m["l0_synthesis_budget"], p_1m["l0_discussion_budget"]), (1_000_000, 115_000, 80_000))
+        self.assertEqual((p_500k["window_tokens"], p_500k["l0_synthesis_budget"], p_500k["l0_discussion_budget"]), (500_000, 96_000, 76_000))
+        self.assertEqual((p_272k["window_tokens"], p_272k["l0_synthesis_budget"], p_272k["l0_discussion_budget"]), (272_000, 80_000, 72_000))
+        self.assertEqual((p_200k["window_tokens"], p_200k["l0_synthesis_budget"], p_200k["l0_discussion_budget"]), (200_000, 68_000, 60_000))
+        self.assertEqual((p_128k["window_tokens"], p_128k["l0_synthesis_budget"], p_128k["l0_discussion_budget"]), (128_000, 52_000, 44_000))
+        self.assertLessEqual(p_64k["l0_discussion_budget"], 32_000)
+
+        # Verify 82K R1+R2 Roundtable now triggers full verbatim P3 Synthesis inside 115K Gemini 4 budget!
+        bs = ce.BlobStore("TASK-V580-SYN82K")
+        msgs_82k = [
+            {"id": "G0", "sender_id": "user", "sender_name": "负责人", "kind": "user_goal", "round_label": "任务发起", "content": "G" * 2500},
+            {"id": "R1A", "sender_id": "a", "sender_name": "A", "kind": "speech", "round_label": "第 1 轮", "content": "R1A_MARK " + ("甲" * 12500)},
+            {"id": "R1B", "sender_id": "b", "sender_name": "B", "kind": "speech", "round_label": "第 1 轮", "content": "R1B_MARK " + ("乙" * 12500)},
+            {"id": "R1C", "sender_id": "c", "sender_name": "C", "kind": "speech", "round_label": "第 1 轮", "content": "R1C_MARK " + ("丙" * 12500)},
+            {"id": "R1D", "sender_id": "d", "sender_name": "D", "kind": "speech", "round_label": "第 1 轮", "content": "R1D_MARK " + ("丁" * 12500)},
+            {"id": "R2A", "sender_id": "a", "sender_name": "A", "kind": "speech", "round_label": "第 2 轮", "content": "R2A_MARK " + ("戊" * 7000)},
+            {"id": "R2B", "sender_id": "b", "sender_name": "B", "kind": "speech", "round_label": "第 2 轮", "content": "R2B_MARK " + ("己" * 7000)},
+            {"id": "R2C", "sender_id": "c", "sender_name": "C", "kind": "speech", "round_label": "第 2 轮", "content": "R2C_MARK " + ("庚" * 7000)},
+            {"id": "R2D", "sender_id": "d", "sender_name": "D", "kind": "speech", "round_label": "第 2 轮", "content": "R2D_MARK " + ("辛" * 7000)},
+        ]
+        snap_r1 = [{"stage_index": 1, "visibility_scope": "stage_1_all", "rendered_md": "Stage 1 摘要卡", "event_ids": ["G0", "R1A", "R1B", "R1C", "R1D"]}]
+        plan_82k = ce.compile_turn_prompt(
+            zone_a_blocks=["Zone A " + ("规" * 1500)],
+            zone_b_static_blocks=["Goal"],
+            sealed_snapshots=snap_r1,
+            visible_msgs=msgs_82k,
+            is_blind_r1=False,
+            current_stage_index=3,
+            step_prompt_block="终稿汇总",
+            handoff_block="",
+            protocol_blocks=[],
+            room_md_path="room.md",
+            blob_store=bs,
+            session_id=None,
+            session_metric=None,
+            model_slug="gemini-4-neon",
+            cfg=ce.ContextBudgetConfig(),
+            step_type="synthesis",
+        )
+        self.assertEqual(plan_82k["budget_chars"], 115_000)
+        self.assertEqual(plan_82k["used_snapshots"], 0, "82K R1+R2 MUST fit 100% verbatim in 115K Gemini 4 synthesis!")
+        self.assertIn("R1A_MARK", plan_82k["prompt"])
+        self.assertIn("R2D_MARK", plan_82k["prompt"])
+        self.assertNotIn("按公平配额压缩", plan_82k["prompt"])
+
+        # --- 3 & 4. switch_member_config & pending_config auto-adapt effort, session, pending steps & name tag ---
+        proj_dir = os.path.join(self.tmp_dir, f"v580_adapt_{time.time_ns()}")
+        os.makedirs(proj_dir, exist_ok=True)
+        fake_caps = {
+            "cli": {"installed": True, "logged_in": True},
+            "models": [],
+            "clients": {
+                "antigravity": {
+                    "cli": {"installed": True, "logged_in": True},
+                    "models": [
+                        {"slug": "gemini-4-neon", "display_name": "Gemini 4 Neon", "supported_reasoning_efforts": ["low", "medium", "high", "xhigh"], "default_reasoning_effort": "high", "variants": {"low": "gemini-4-neon-low", "medium": "gemini-4-neon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"}},
+                        {"slug": "claude-opus-5-5", "display_name": "Claude Opus 5.5", "supported_reasoning_efforts": ["low", "medium", "high"], "default_reasoning_effort": "high", "variants": {"low": "claude-opus-5-5-low", "medium": "claude-opus-5-5-medium", "high": "claude-opus-5-5-high"}},
+                        {"slug": "gemini-pro-orchestrator", "display_name": "Orchestrator (Carbon)", "supported_reasoning_efforts": ["default"], "default_reasoning_effort": "default", "variants": {"default": "gemini-pro-orchestrator"}},
+                        {"slug": "gpt-oss-120b", "display_name": "GPT-OSS 120B", "supported_reasoning_efforts": ["medium"], "default_reasoning_effort": "medium", "variants": {"medium": "gpt-oss-120b-medium"}},
+                    ],
+                },
+                "codex": {
+                    "cli": {"installed": True, "logged_in": True},
+                    "models": [
+                        {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "supported_reasoning_efforts": ["low", "medium", "high", "xhigh"], "default_reasoning_effort": "low", "context_window": 500_000},
+                        {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra", "supported_reasoning_efforts": ["low", "medium", "high"], "default_reasoning_effort": "low", "context_window": 272_000},
+                    ],
+                },
+            },
+        }
+        orch = TeamOrchestrator(
+            state_file=self.state_path,
+            adapter=CodexAdapter(runner_override=lambda *a, **k: CodexExecutionResult(session_id="s", response_text="ok", partial_text="", exit_code=0, turn_completed=True, requested_config={}, accepted_config={})),
+            agy_adapter=AgyAdapter(runner_override=lambda *a, **k: CodexExecutionResult(session_id="s", response_text="ok", partial_text="", exit_code=0, turn_completed=True, requested_config={}, accepted_config={})),
+            auto_start_scheduler=False,
+        )
+        orch.switch_project(proj_dir)
+        # Seed agy_gemini with xhigh effort, an existing session_id, and a pending task step carrying a stale worker_session_id
+        def _seed_state(st):
+            st["members"]["agy_gemini"]["model"] = "gemini-4-neon"
+            st["members"]["agy_gemini"]["reasoning_effort"] = "xhigh"
+            st["members"]["agy_gemini"]["session_id"] = "sess-old-neon-123"
+            st["members"]["agy_gemini"]["name"] = "OpenScience 科研首席 (Gemini 4 Neon)"
+            st["tasks"].append({
+                "id": "TASK-PEND-ADAPT",
+                "title": "pending",
+                "status": "queued",
+                "project_path": proj_dir,
+                "steps": [{"step_index": 0, "member_id": "agy_gemini", "status": "pending", "worker_session_id": "sess-old-neon-123"}],
+            })
+        orch.store.mutate(_seed_state)
+
+        with mock.patch.object(orch, "get_capabilities", return_value=fake_caps), \
+             mock.patch.object(orch, "_validate_client_model_effort", return_value=None):
+            # Switch same client (antigravity) from gemini-4-neon (xhigh) -> claude-opus-5-5 WITHOUT passing effort!
+            sw1 = orch.switch_member_config("agy_gemini", model="claude-opus-5-5", reason="切换至 Claude 审稿")
+            self.assertEqual(sw1["applied"], "immediate")
+            mem1 = sw1["member"]
+            self.assertEqual(mem1["model"], "claude-opus-5-5")
+            self.assertEqual(mem1["reasoning_effort"], "high", "xhigh MUST auto-clamp to high on Claude Opus 5.5!")
+            self.assertIsNone(mem1["session_id"], "Same-client model switch MUST reset stale session_id!")
+            self.assertIn("sess-old-neon-123", mem1["session_history"])
+            self.assertEqual(mem1["name"], "OpenScience 科研首席 (Claude Opus 5.5)", "Parenthesized model tag MUST auto-sync!")
+            self.assertTrue(sw1["adaptation"]["session_reset"])
+            self.assertEqual(sw1["adaptation"]["pending_steps_cleared"], 1)
+            self.assertIn("xhigh", str(sw1["adaptation"]["effort_adapted"]))
+            self.assertEqual(sw1["adaptation"]["profile"]["l0_discussion_budget"], 60_000)
+
+            # Verify pending task step's stale worker_session_id was cleared!
+            tk_after = next(x for x in orch.store.snapshot()["tasks"] if x["id"] == "TASK-PEND-ADAPT")
+            self.assertIsNone(tk_after["steps"][0]["worker_session_id"])
+
+            # Switch to Orchestrator (only supports ['default']) -> auto-clamps high -> default!
+            sw2 = orch.switch_member_config("agy_gemini", model="gemini-pro-orchestrator")
+            self.assertEqual(sw2["member"]["reasoning_effort"], "default")
+            self.assertEqual(sw2["member"]["name"], "OpenScience 科研首席 (Orchestrator (Carbon))")
+
+            # Custom name WITHOUT model tag MUST NOT be clobbered when switching model!
+            sw3 = orch.switch_member_config("agy_gemini", name="首席方法学顾问", model="gpt-oss-120b")
+            self.assertEqual(sw3["member"]["name"], "首席方法学顾问")
+            self.assertEqual(sw3["member"]["reasoning_effort"], "medium")
+            self.assertEqual(sw3["adaptation"]["profile"]["window_tokens"], 128_000)
+
+        # --- 5. Self-naming model family dialect tuning ---
+        self.assertIn("active_model=claude-opus-5-5", tr._build_model_family_tuning("antigravity", "claude-opus-5-5"))
+        self.assertIn("gpt-7-nova", tr._build_model_family_tuning("codex", "gpt-7-nova"))
+        self.assertIn("gpt-oss-120b", tr._build_model_family_tuning("antigravity", "gpt-oss-120b"))
+        self.assertIn("gemini-pro-orchestrator", tr._build_model_family_tuning("antigravity", "gemini-pro-orchestrator"))
+
+    def test_40_v581_deep_roundtable_fixes(self) -> None:
+        """Verify all 8 v5.8.1 deep forensic fixes derived from TASK-f7a5d905:
+        P0-1: Exact Codex session JSONL per-turn delta & real peak_context_tokens + AGY/Codex cumulative resume dedup;
+        P0-2: Anti-loss consult draft preservation when post-consult final shrinks to a narrow addendum;
+        P0-3: Unclipped human directives (`user_choice`) in snapshots AND pinned across sealed snapshots;
+        P0-4: Resilient Synthesis P3 full-round pass-through for 96.8K R1+R2 inside 115K Gemini 4 budget;
+        P1-5: Preserve real `prefix_sha256` across `pua_passthrough` + exclude hidden thinking tokens from rollover occupancy;
+        P1-6: Anchor current round & seat boundary inside `submit_user_answers` prompt;
+        P1-7 & P2-8: Accurate cache-eligible `cache_hit_ratio`, consistent consult `total_tokens`/duration, and standby backup filtering.
+        """
+        import codex_adapter as ca
+        import context_engine as ce
+        import team_runtime as tr
+
+        # --- P0-1a: Authoritative Codex session JSONL parser (exact 2-turn TASK-f7a5d905 ground truth) ---
+        fake_sess_dir = os.path.join(self.tmp_dir, "codex_sessions_v581", "2026", "12", "01")
+        os.makedirs(fake_sess_dir, exist_ok=True)
+        sid_codex = "01a22ce2-54fa-7800-8804-f5679027ec44"
+        jsonl_fp = os.path.join(fake_sess_dir, f"rollout-2026-12-01T10-00-00-{sid_codex}.jsonl")
+        rows = [
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 149832, "cached_input_tokens": 130000, "output_tokens": 14377}, "total_token_usage": {"input_tokens": 1606164, "cached_input_tokens": 1441280, "output_tokens": 14377}}}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 186983, "cached_input_tokens": 170000, "output_tokens": 4000}, "total_token_usage": {"input_tokens": 1793147, "cached_input_tokens": 1611280, "output_tokens": 18377}}}},
+            # Duplicate heartbeat with identical total_token_usage MUST be deduplicated!
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 186983, "cached_input_tokens": 170000, "output_tokens": 4000}, "total_token_usage": {"input_tokens": 1793147, "cached_input_tokens": 1611280, "output_tokens": 18377}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 192615, "cached_input_tokens": 180000, "output_tokens": 4000}, "total_token_usage": {"input_tokens": 1985762, "cached_input_tokens": 1791280, "output_tokens": 22377}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 198016, "cached_input_tokens": 185000, "output_tokens": 4000}, "total_token_usage": {"input_tokens": 2183778, "cached_input_tokens": 1976280, "output_tokens": 26377}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 205804, "cached_input_tokens": 190000, "output_tokens": 5000}, "total_token_usage": {"input_tokens": 2389582, "cached_input_tokens": 2166280, "output_tokens": 31377}}}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 211289, "cached_input_tokens": 206584, "output_tokens": 5830}, "total_token_usage": {"input_tokens": 2600871, "cached_input_tokens": 2372864, "output_tokens": 37207}}}},
+        ]
+        with open(jsonl_fp, "w", encoding="utf-8") as jf:
+            for r in rows:
+                jf.write(json.dumps(r) + "\n")
+
+        exact_u = ca.read_codex_session_turn_usage(sid_codex, sessions_dir=os.path.join(self.tmp_dir, "codex_sessions_v581"))
+        self.assertIsNotNone(exact_u)
+        self.assertEqual(exact_u["internal_api_calls"], 5, "Duplicate heartbeat must be deduped -> exactly 5 calls")
+        self.assertEqual(exact_u["peak_context_tokens"], 211289, "Must read exact 211,289 peak instead of 427,286!")
+        self.assertEqual(exact_u["input_tokens"], 994707, "Must compute exact Turn 1 delta (2,600,871 - 1,606,164 = 994,707)")
+        self.assertEqual(exact_u["cached_input_tokens"], 931584)
+        self.assertEqual(exact_u["output_tokens"], 22830)
+        self.assertEqual(exact_u["total_tokens"], 994707 + 22830)
+        self.assertFalse(exact_u["usage_is_cumulative_session"])
+
+        # --- P0-1b: Cumulative resume de-accumulation helper ---
+        agy_t1_delta = tr._deaccumulate_cli_usage(
+            {"input_tokens": 374720, "output_tokens": 48790, "internal_api_calls": 4, "usage_is_cumulative_session": True},
+            prev_cum_in=145033,
+            prev_cum_out=33981,
+        )
+        self.assertEqual(agy_t1_delta["input_tokens"], 229687)
+        self.assertEqual(agy_t1_delta["output_tokens"], 14809)
+        self.assertEqual(agy_t1_delta["total_tokens"], 229687 + 14809)
+        self.assertEqual(agy_t1_delta["session_cumulative_input_tokens"], 374720)
+        agy_t1_norm = ce.normalize_usage(agy_t1_delta, model_slug="claude-opus-5-5")
+        self.assertLess(agy_t1_norm["peak_context_tokens"], 70000, f"Calibrated AGY peak must be ~66K, got {agy_t1_norm['peak_context_tokens']}")
+
+        # --- P0-2: Anti-loss consult draft digest preservation ---
+        rich_draft = (
+            "# 第 2 轮交叉核验（红队质询）：agy_claude_reviewer\n\n"
+            "## 一、Steelman 与独立复核\n"
+            "对 codex_documenter 与 codex_reviewer 的核心论据复核如下：" + ("详细统计核验分析内容。" * 60) + "\n\n"
+            "## 二、对队友的点名纠偏\n"
+            "BLOCKING: agy_carbon_plotter 提到的 tblPrEx 行级属性需要按参考文件表 3.1 核准；codex_documenter 高血压编码需核实。" + ("展开论证。" * 80) + "\n\n"
+            "## 三、待外部核实（148 vs 95）\n"
+            "请 @codex_author 核查 53 例西宁常住病例分歧。" + ("说明。" * 40)
+        )
+        narrow_addendum = (
+            "# 本步最终交付（已整合 codex_author 回复）\n\n"
+            "## 结论\n"
+            "148 例与 95 例差 53 例，Sheet1 第 269 行为非西宁，建议标为待核实。" + ("补遗说明。" * 25)
+        )
+        self_contained_final = rich_draft + "\n\n## 四、整合 codex_author 回复\nSheet1 第 269 行为非西宁，结论已更新。"
+        dig_narrow = ce.extract_unmerged_draft_digest(rich_draft, narrow_addendum)
+        self.assertTrue(bool(dig_narrow), "Narrow addendum MUST trigger unmerged cross-review digest preservation!")
+        self.assertIn("tblPrEx", dig_narrow)
+        self.assertIn("agy_carbon_plotter", dig_narrow)
+        self.assertEqual(ce.extract_unmerged_draft_digest(rich_draft, self_contained_final), "", "Self-contained final MUST NOT duplicate draft!")
+
+        # --- P0-3: Unclipped human directives (`user_choice`) in snapshots AND pinned across sealed snapshots ---
+        bs = ce.BlobStore("TASK-V581-RULING")
+        human_choice_text = (
+            "【用户已完成问题与选项确认】\n"
+            "- 问题1 → 用户选择：严格不新增任何数值，无法给出数值的相关讨论句一律删除\n"
+            "- 问题2 → 用户选择：暂以中性命名\n"
+            "- 用户补充说明：严格保持现稿框架与已报告数值不变（原5.3.2已有的75.0%遮挡覆盖率可移入第3章结果；"
+            "对照两部分统一规范表述为第一批对照资料220条与第二批对照资料101条，并在局限性说明具体来源科室记载不完整）。"
+        )
+        r1_events = [
+            {"id": "C-S0", "sender_id": "codex_documenter", "sender_name": "撰写官", "kind": "speech", "content": "R1_DOC_OK " + ("文" * 3000)},
+            {"id": "C-UC", "sender_id": "user", "sender_name": "项目负责人 (你)", "kind": "user_choice", "content": human_choice_text},
+        ]
+        snap1 = ce.seal_round_snapshot(
+            r1_events, visibility_scope="stage_1_all", stage_index=1, cutoff_seq=2, task_meta={}, blob_store=bs, round_label="第 1 轮"
+        )
+        self.assertIn("第一批对照资料220条与第二批对照资料101条", snap1["rendered_md"], "Snapshot MUST NEVER mid-word truncate user_choice!")
+        self.assertIn("严格不新增任何数值", snap1["rendered_md"])
+
+        # Even when P3 does NOT trigger (e.g. tight 30K explicit budget using Stage 1 snapshot), user_choice MUST still be pinned verbatim!
+        r2_msgs = r1_events + [
+            {"id": "C-R2", "sender_id": "codex_reviewer", "sender_name": "红队官", "kind": "speech", "content": "R2_REV_OK " + ("评" * 8000)},
+        ]
+        plan_pinned = ce.compile_turn_prompt(
+            zone_a_blocks=["Zone A"],
+            zone_b_static_blocks=[],
+            sealed_snapshots=[snap1],
+            visible_msgs=r2_msgs,
+            is_blind_r1=False,
+            current_stage_index=3,
+            step_prompt_block="终稿汇总",
+            handoff_block="",
+            protocol_blocks=[],
+            room_md_path="room.md",
+            blob_store=bs,
+            session_id=None,
+            session_metric=None,
+            model_slug="gpt-6.2-astra",
+            cfg=ce.ContextBudgetConfig(max_prompt_chars=24_000, explicit_budget=True),
+            step_type="synthesis",
+        )
+        self.assertIn("第一批对照资料220条与第二批对照资料101条", plan_pinned["prompt"])
+        self.assertIn("严格不新增任何数值", plan_pinned["prompt"])
+
+        # --- P0-4: Resilient P3 full-round pass-through reproduces TASK-f7a5d905 (96.8K with 24.7K giant R1 speech in 115K!) ---
+        msgs_97k = [
+            {"id": "G0", "sender_id": "user", "sender_name": "你", "kind": "user_goal", "round_label": "任务发起", "content": "GOAL_MARK " + ("标" * 3800)},
+            {"id": "R1-Q", "sender_id": "agy_claude_reviewer", "sender_name": "审稿官", "kind": "question_to_user", "round_label": "请示", "content": "R1_CLAUDE_Q " + ("审" * 10000)},
+            {"id": "R1-0", "sender_id": "codex_documenter", "sender_name": "撰写官", "kind": "speech", "round_label": "第 1 轮", "content": "R1_DOC_EXACT " + ("写" * 10500)},
+            {"id": "R1-2", "sender_id": "codex_reviewer", "sender_name": "红队官", "kind": "speech", "round_label": "第 1 轮", "content": "R1_RED_EXACT " + ("核" * 10200)},
+            {"id": "R1-UC", "sender_id": "user", "sender_name": "你", "kind": "user_choice", "round_label": "选项确认", "content": human_choice_text},
+            {"id": "R1-1", "sender_id": "agy_claude_reviewer", "sender_name": "审稿官", "kind": "speech", "round_label": "第 1 轮", "content": "R1_CLAUDE_OK " + ("复" * 6500)},
+            {"id": "R1-3", "sender_id": "agy_carbon_plotter", "sender_name": "绘图官", "kind": "speech", "round_label": "第 1 轮", "content": "R1_CARBON_GIANT " + ("图" * 24500)},
+            {"id": "R2-6", "sender_id": "codex_reviewer", "sender_name": "红队官", "kind": "speech", "round_label": "第 2 轮", "content": "R2_RED_EXACT " + ("驳" * 7600)},
+            {"id": "R2-5D", "sender_id": "agy_claude_reviewer", "sender_name": "审稿官", "kind": "speech", "round_label": "第 2 轮", "content": rich_draft, "pre_consult_draft": True, "superseded_by_step_final": True, "preserved_unmerged_digest": dig_narrow},
+            {"id": "R2-4", "sender_id": "codex_documenter", "sender_name": "撰写官", "kind": "speech", "round_label": "第 2 轮", "content": "R2_DOC_EXACT " + ("演" * 7100)},
+            {"id": "R2-7", "sender_id": "agy_carbon_plotter", "sender_name": "绘图官", "kind": "speech", "round_label": "第 2 轮", "content": "R2_CARBON_EXACT " + ("版" * 11200)},
+            {"id": "R2-5F", "sender_id": "agy_claude_reviewer", "sender_name": "审稿官", "kind": "speech", "round_label": "第 2 轮", "content": narrow_addendum},
+        ]
+        snap_97k = [{"stage_index": 1, "visibility_scope": "stage_1_all", "rendered_md": "Stage 1 卡", "event_ids": ["G0", "R1-Q", "R1-0", "R1-2", "R1-UC", "R1-1", "R1-3"]}]
+        plan_97k = ce.compile_turn_prompt(
+            zone_a_blocks=["Zone A " + ("规" * 1500)],
+            zone_b_static_blocks=["Goal"],
+            sealed_snapshots=snap_97k,
+            visible_msgs=msgs_97k,
+            is_blind_r1=False,
+            current_stage_index=3,
+            step_prompt_block="终稿汇总",
+            handoff_block="",
+            protocol_blocks=[],
+            room_md_path="room.md",
+            blob_store=bs,
+            session_id=None,
+            session_metric=None,
+            model_slug="gemini-4-neon",
+            cfg=ce.ContextBudgetConfig(),
+            step_type="synthesis",
+        )
+        self.assertTrue(plan_97k["synthesis_full_verbatim"], "96.8K R1+R2 inside 115K MUST activate resilient P3 instead of dropping Stage 1!")
+        self.assertEqual(plan_97k["used_snapshots"], 0)
+        self.assertIn("R1_DOC_EXACT", plan_97k["prompt"])
+        self.assertIn("R1_RED_EXACT", plan_97k["prompt"])
+        self.assertIn("R1_CARBON_GIANT", plan_97k["prompt"])
+        self.assertIn("第一批对照资料220条与第二批对照资料101条", plan_97k["prompt"])
+        self.assertIn("tblPrEx", plan_97k["prompt"], "Preserved unmerged consult digest MUST surface in Synthesis!")
+
+        # --- P1-5 + P1-6 + P2-8 End-to-End Orchestrator Verification ---
+        proj_dir = os.path.join(self.tmp_dir, f"v581_e2e_{time.time_ns()}")
+        os.makedirs(proj_dir, exist_ok=True)
+        seen_prompts: List[Dict[str, Any]] = []
+        claude_state = {"asked": False, "consulted": False}
+
+        def v581_runner(prompt, session_id, **kwargs):
+            req_cfg = dict(kwargs.get("requested_config") or {})
+            acc_cfg = dict(kwargs.get("accepted_config") or {})
+            client = req_cfg.get("client", "codex")
+            seen_prompts.append({"prompt": prompt, "session_id": session_id, "client": client})
+
+            # Specialist consult handler (`codex_author` called off-roster)
+            if "【团队实时协助请求】" in prompt:
+                return CodexExecutionResult(
+                    session_id="sess-peer-consult",
+                    response_text="**判定 (Verdict)**：`REFUTED`\n**核查证据**：Sheet1 第 269 行为非西宁。",
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config=acc_cfg,
+                    usage={"input_tokens": 50000, "cached_input_tokens": 40000, "output_tokens": 800, "internal_api_calls": 2},
+                )
+
+            # Claude R1 -> asks user -> resumes with cumulative AGY usage & 48K hidden thinking tokens!
+            if "(ID: agy_claude_reviewer)" in prompt and "第 1 轮独立盲评阶段" in prompt and not claude_state["asked"]:
+                claude_state["asked"] = True
+                return CodexExecutionResult(
+                    session_id="sess-claude-r1",
+                    response_text='初步核查完成。\n```team_questions\n{"questions":[{"id":"q1","question":"是否新增数值？","options":["(推荐) 严格不新增","允许新增"]}]}\n```',
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config={**acc_cfg, "turn_duration_seconds": 120.0},
+                    usage={"input_tokens": 145033, "output_tokens": 33981, "internal_api_calls": 12, "turn_duration_seconds": 120.0},
+                )
+            if session_id == "sess-claude-r1" and "【用户已完成问题与选项确认" in prompt:
+                return CodexExecutionResult(
+                    session_id="sess-claude-r1",
+                    response_text="CLAUDE_R1_AFTER_CHOICE_OK " + ("精炼方法学意见。" * 80),
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config={**acc_cfg, "turn_duration_seconds": 95.0},
+                    # Cumulative AGY usage (374,720 total in, 48,790 total out including hidden thinking!)
+                    usage={"input_tokens": 374720, "output_tokens": 48790, "internal_api_calls": 4, "usage_is_cumulative_session": True, "turn_duration_seconds": 95.0},
+                )
+
+            # Claude R2 (should stay in sess-claude-r1 with ZERO false rollover + Delta Mode!) + trigger @codex_author consult with cumulative subturns!
+            if session_id == "sess-claude-r1" and "同会话增量帧 Delta Frame" in prompt and not claude_state["consulted"]:
+                claude_state["consulted"] = True
+                return CodexExecutionResult(
+                    session_id="sess-claude-r1",
+                    response_text=rich_draft + '\n```team_consult\n{"to":"codex_author","question":"核查148例"}\n```',
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config={**acc_cfg, "turn_duration_seconds": 248.5},
+                    usage={"input_tokens": 574720, "output_tokens": 60790, "internal_api_calls": 5, "usage_is_cumulative_session": True, "turn_duration_seconds": 248.5},
+                )
+            if session_id == "sess-claude-r1" and "【收到队友" in prompt:
+                return CodexExecutionResult(
+                    session_id="sess-claude-r1",
+                    response_text=narrow_addendum,
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config={**acc_cfg, "turn_duration_seconds": 78.1},
+                    usage={"input_tokens": 654720, "output_tokens": 68790, "internal_api_calls": 3, "usage_is_cumulative_session": True, "turn_duration_seconds": 78.1},
+                )
+
+            # Codex documenter (reports 92% cache hit!)
+            if client == "codex":
+                is_resumed = bool(session_id)
+                return CodexExecutionResult(
+                    session_id=session_id or "sess-codex-doc",
+                    response_text="CODEX_SPEECH_OK " + ("核查内容。" * 60),
+                    partial_text="",
+                    exit_code=0,
+                    turn_completed=True,
+                    requested_config=req_cfg,
+                    accepted_config=acc_cfg,
+                    usage={
+                        "input_tokens": 200000 if is_resumed else 100000,
+                        "cached_input_tokens": 184000 if is_resumed else 92000,
+                        "output_tokens": 3000 if is_resumed else 1500,
+                        "internal_api_calls": 4,
+                        "usage_is_cumulative_session": is_resumed,
+                    },
+                )
+
+            return CodexExecutionResult(
+                session_id=session_id or "sess-host-syn",
+                response_text="HOST_SYNTHESIS_FINAL_OK",
+                partial_text="",
+                exit_code=0,
+                turn_completed=True,
+                requested_config=req_cfg,
+                accepted_config=acc_cfg,
+                usage={"input_tokens": 80000, "output_tokens": 4000, "internal_api_calls": 3},
+            )
+
+        orch = TeamOrchestrator(
+            state_file=self.state_path,
+            adapter=CodexAdapter(runner_override=v581_runner),
+            agy_adapter=AgyAdapter(runner_override=v581_runner),
+            auto_start_scheduler=True,
+        )
+        try:
+            orch.switch_project(proj_dir)
+            orch.update_binding(max_concurrency=4)
+            # Inject a stale backup_of member to verify P2-8c filters it out of standby_peers!
+            def _add_stale_bk(st):
+                st["members"]["agy_claude_reviewer_bk_stale"] = {
+                    **dict(st["members"]["agy_claude_reviewer"]),
+                    "id": "agy_claude_reviewer_bk_stale",
+                    "name": "审稿官 [替补 · Stale]",
+                    "backup_of": "agy_claude_reviewer",
+                }
+            orch.store.mutate(_add_stale_bk)
+
+            t = orch.create_task(
+                title="v5.8.1 全链路修复回归测试",
+                goal="验证累计去重、防误滚转、锚定、防丢评与精准缓存命中率",
+                execution_mode="roundtable",
+                participants=["codex_documenter", "agy_claude_reviewer"],
+                host_member_id="agy_gemini",
+                discussion_rounds=2,
+                enable_host_opening=False,
+                sandbox="read-only",
+            )
+            # Wait until Claude pauses on awaiting_user
+            dl = time.time() + 12.0
+            cur = t
+            while time.time() < dl:
+                cur = next(x for x in orch.store.snapshot()["tasks"] if x["id"] == t["id"])
+                if cur["status"] == "awaiting_user":
+                    break
+                time.sleep(0.06)
+            self.assertEqual(cur["status"], "awaiting_user")
+
+            # Submit user answer with global note -> P1-6 MUST anchor current round & seat!
+            orch.answer_questions(
+                t["id"],
+                answers=[{"id": "q1", "selected": "严格不新增"}],
+                custom_note="请继续完成各席位发言、交叉互评与主持人汇总决议。",
+            )
+            dl = time.time() + 18.0
+            while time.time() < dl:
+                cur = next(x for x in orch.store.snapshot()["tasks"] if x["id"] == t["id"])
+                if cur["status"] == "succeeded":
+                    break
+                time.sleep(0.06)
+            self.assertEqual(cur["status"], "succeeded")
+
+            # Verify P1-6 seat/round boundary anchor appeared in user-answer resume prompt!
+            pua_prompts = [p["prompt"] for p in seen_prompts if p["prompt"].startswith("【用户已完成问题与选项确认")]
+            self.assertEqual(len(pua_prompts), 1)
+            self.assertIn("【当前执行边界锚定】", pua_prompts[0])
+            self.assertIn("第 1 轮 · 盲评立论", pua_prompts[0])
+
+            # Verify P2-8c stale backup_of member NEVER appeared in standby_peers!
+            self.assertTrue(all("agy_claude_reviewer_bk_stale" not in p["prompt"] for p in seen_prompts))
+
+            # Verify P1-5: Claude stayed in sess-claude-r1 across R1 -> PUA -> R2 with ZERO false rollovers & Delta Mode!
+            r2_claude_step = next(s for s in cur["steps"] if s["member_id"] == "agy_claude_reviewer" and s["stage_index"] == 2)
+            self.assertEqual(r2_claude_step["worker_session_id"], "sess-claude-r1", "Claude MUST NOT falsely rollover after user_choice!")
+            self.assertTrue(r2_claude_step["attempts"][-1]["context_telemetry"]["is_delta"], "Prefix preserved across pua_passthrough -> Delta Mode active!")
+            self.assertEqual(int((cur.get("context_stats") or {}).get("rollover_count") or 0), 0)
+
+            # Verify P0-1b & P2-8b: Claude R2 consult attempt has de-accumulated tokens, consistent total_tokens, and summed duration (248.5 + 78.1 = 326.6s)!
+            r2_c_att = r2_claude_step["attempts"][-1]
+            r2_c_u = r2_c_att["usage"]
+            self.assertEqual(r2_c_u["input_tokens"], 280000, "200K + 80K true subturn deltas, NOT triple-counted cumulative!")
+            self.assertEqual(r2_c_u["output_tokens"], 20000, "12K + 8K true subturn deltas!")
+            self.assertEqual(r2_c_u["total_tokens"], 300000, "total_tokens MUST equal input_tokens + output_tokens!")
+            self.assertAlmostEqual(float(r2_c_att["accepted_config"].get("turn_duration_seconds") or 0), 326.6, places=1)
+
+            # Verify P0-2: Self-contained contract in consult re-entry AND preserved digest in Host Synthesis!
+            consult_re_prompts = [p["prompt"] for p in seen_prompts if "【收到队友" in p["prompt"]]
+            self.assertEqual(len(consult_re_prompts), 1)
+            self.assertIn("自包含的本步完整最终交付", consult_re_prompts[0])
+            host_prompts = [p["prompt"] for p in seen_prompts if "(ID: agy_gemini)" in p["prompt"]]
+            self.assertTrue(host_prompts)
+            self.assertIn("tblPrEx", host_prompts[-1], "Host MUST still see unmerged cross-review points from pre_consult_draft!")
+            self.assertIn("严格不新增", host_prompts[-1], "Host MUST see unclipped user_choice!")
+
+            # Verify P2-8a: Task cache_hit_ratio only divides by cache-eligible (Codex) input tokens -> ~0.896 (NOT diluted to ~0.25 by AGY!)
+            cs_final = cur.get("context_stats") or {}
+            self.assertGreater(float(cs_final.get("cache_hit_ratio") or 0), 0.85, f"AGY cached=None MUST NOT dilute Codex cache_hit_ratio: {cs_final}")
+            self.assertEqual(int(cs_final.get("consult_turns_total") or 0), 1)
+            # Codex session total_input_tokens MUST be 200,000 (100K Turn 0 + 100K Turn 1 delta), NOT 300,000!
+            self.assertEqual(int(cur["session_metrics"]["sess-codex-doc"]["total_input_tokens"]), 200000)
+
+            # Verify UI safeSliceMarkdown never leaves a dangling empty Markdown table header at slice boundary
+            import subprocess as _sp
+            with open(os.path.join(PROTO_DIR, "sidebar_panel.html"), encoding="utf-8") as _hf2:
+                ht2 = _hf2.read()
+            s_i = ht2.index("function safeSliceMarkdown(")
+            e_i = ht2.index("function _replaceMdLinksAndImagesLinear(")
+            slice_fn_src = ht2[s_i:e_i]
+            js_tbl_test = (
+                slice_fn_src
+                + "\nconst md = 'Intro line '.repeat(72) + '\\n\\n| Col A | Col B |\\n|---|---|\\n| 1 | 2 |\\n| 3 | 4 |';\n"
+                + "const out = safeSliceMarkdown(md, 815);\n"
+                + "console.log(JSON.stringify({outLen: out.length, hasDanglingSep: /\\|---\\|---\\|\\s*$/.test(out), hasDanglingHdr: /\\| Col A \\| Col B \\|\\s*$/.test(out)}));\n"
+            )
+            p_js = _sp.run(["node", "-e", js_tbl_test], capture_output=True, text=True, timeout=5)
+            self.assertEqual(p_js.returncode, 0, p_js.stderr)
+            r_js = json.loads(p_js.stdout.strip().splitlines()[-1])
+            self.assertFalse(r_js["hasDanglingSep"], f"Dangling table separator leaked: {r_js}")
+            self.assertFalse(r_js["hasDanglingHdr"], f"Dangling table header leaked: {r_js}")
+        finally:
+            orch.stop_scheduler()
 
 
 if __name__ == "__main__":

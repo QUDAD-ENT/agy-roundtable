@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from context_engine import classify_turn_error
+from context_engine import classify_turn_error, get_model_adaptation_profile, register_model_windows
 
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
@@ -71,19 +71,27 @@ def count_codex_logical_api_calls(
     *,
     wave_merge_sec: float = 0.30,
 ) -> Tuple[int, int]:
-    """Count logical LLM API roundtrips from a Codex JSONL event stream via in-flight `0 -> 1` tool burst tracking.
+    """Count logical LLM API roundtrips from a Codex JSONL event stream via separated local-tool & web_search burst tracking.
 
-    Codex CLI often omits `reasoning` items between consecutive command batches; tracking concurrent in-flight
-    tool IDs counts 15 sequential waves of 4 parallel commands as EXACTLY 15 batches (16 API calls) instead of
-    collapsing them into 2~3 batches and falsely triggering peak-context clamping / proactive session rollover.
+    - Local tools (`command_execution`, `file_change`, `mcp_tool_call`, etc.) are counted via exact `0 -> 1`
+      in-flight wave transitions (immune to missing `reasoning` events AND immune to overlapping long-running `web_search`).
+    - Server-side `web_search` items are tracked separately: each completed `web_search` item executes internal
+      search/page-read passes billing the cached prompt context, plus standalone search waves add their outer turn.
     """
-    tool_batches = 0
+    local_batches = 0
+    ws_standalone_batches = 0
+    ws_items_completed = 0
     tool_items_total = 0
-    in_flight_ids: set = set()
-    in_flight_anon = 0
+
+    local_in_flight_ids: set = set()
+    local_in_flight_anon = 0
+    ws_in_flight_ids: set = set()
+    ws_in_flight_anon = 0
+
     seen_completed_ids: set = set()
-    unmatched_no_ts = 0
-    last_batch_end_ts: Optional[float] = None
+    unmatched_local_no_ts = 0
+    last_local_batch_end_ts: Optional[float] = None
+    last_ws_batch_end_ts: Optional[float] = None
     last_unmatched_ts: Optional[float] = None
     has_ts = isinstance(recv_timestamps, list) and len(recv_timestamps) == len(events)
 
@@ -94,46 +102,231 @@ def count_codex_logical_api_calls(
         iid = str(item_obj.get("id") or "") if item_obj else ""
         ts = recv_timestamps[idx] if has_ts else None
 
-        if et == "item.started" and _is_codex_tool_item(it):
-            if not in_flight_ids and in_flight_anon == 0:
-                if ts is None or last_batch_end_ts is None or (ts - last_batch_end_ts) >= wave_merge_sec:
-                    tool_batches += 1
+        if it == "web_search":
+            if et == "item.started":
+                if not ws_in_flight_ids and ws_in_flight_anon == 0:
+                    local_busy = bool(local_in_flight_ids or local_in_flight_anon > 0)
+                    if not local_busy and (ts is None or last_ws_batch_end_ts is None or (ts - last_ws_batch_end_ts) >= wave_merge_sec):
+                        ws_standalone_batches += 1
+                if iid:
+                    ws_in_flight_ids.add(iid)
+                else:
+                    ws_in_flight_anon += 1
+            elif et == "item.completed":
+                if iid and iid in seen_completed_ids:
+                    continue
+                if iid:
+                    seen_completed_ids.add(iid)
+                tool_items_total += 1
+                ws_items_completed += 1
+                if iid and iid in ws_in_flight_ids:
+                    ws_in_flight_ids.discard(iid)
+                    if not ws_in_flight_ids and ws_in_flight_anon == 0:
+                        last_ws_batch_end_ts = ts
+                elif ws_in_flight_anon > 0:
+                    ws_in_flight_anon -= 1
+                    if not ws_in_flight_ids and ws_in_flight_anon == 0:
+                        last_ws_batch_end_ts = ts
+        elif et == "item.started" and _is_codex_tool_item(it):
+            if not local_in_flight_ids and local_in_flight_anon == 0:
+                if ts is None or last_local_batch_end_ts is None or (ts - last_local_batch_end_ts) >= wave_merge_sec:
+                    local_batches += 1
             if iid:
-                in_flight_ids.add(iid)
+                local_in_flight_ids.add(iid)
             else:
-                in_flight_anon += 1
+                local_in_flight_anon += 1
         elif et == "item.completed" and _is_codex_tool_item(it):
             if iid and iid in seen_completed_ids:
                 continue
             if iid:
                 seen_completed_ids.add(iid)
             tool_items_total += 1
-            if iid and iid in in_flight_ids:
-                in_flight_ids.discard(iid)
-                if not in_flight_ids and in_flight_anon == 0:
-                    last_batch_end_ts = ts
-            elif in_flight_anon > 0:
-                in_flight_anon -= 1
-                if not in_flight_ids and in_flight_anon == 0:
-                    last_batch_end_ts = ts
-            elif not in_flight_ids:
+            if iid and iid in local_in_flight_ids:
+                local_in_flight_ids.discard(iid)
+                if not local_in_flight_ids and local_in_flight_anon == 0:
+                    last_local_batch_end_ts = ts
+            elif local_in_flight_anon > 0:
+                local_in_flight_anon -= 1
+                if not local_in_flight_ids and local_in_flight_anon == 0:
+                    last_local_batch_end_ts = ts
+            elif not local_in_flight_ids:
                 # CLI emitted item.completed without a matching prior item.started
                 if ts is not None:
                     if last_unmatched_ts is None or (ts - last_unmatched_ts) >= wave_merge_sec:
-                        tool_batches += 1
+                        local_batches += 1
                     last_unmatched_ts = ts
                 else:
-                    unmatched_no_ts += 1
+                    unmatched_local_no_ts += 1
         elif et == "turn.started" or (et in ("item.started", "item.completed") and it in ("reasoning", "agent_message")):
-            in_flight_ids.clear()
-            in_flight_anon = 0
-            last_batch_end_ts = None
+            local_in_flight_ids.clear()
+            local_in_flight_anon = 0
+            ws_in_flight_ids.clear()
+            ws_in_flight_anon = 0
+            last_local_batch_end_ts = None
+            last_ws_batch_end_ts = None
             last_unmatched_ts = None
 
-    if unmatched_no_ts > 0:
-        tool_batches += max(1, (unmatched_no_ts + 1) // 2)
+    if unmatched_local_no_ts > 0:
+        local_batches += max(1, (unmatched_local_no_ts + 1) // 2)
 
-    return max(1, 1 + tool_batches), tool_items_total
+    # Each local wave = 1 API roundtrip; each completed server-side web_search item adds its internal search/read
+    # pass billing the cached context, plus standalone search waves add their outer roundtrip.
+    total_tool_passes = local_batches + ws_items_completed + ws_standalone_batches
+    return max(1, 1 + total_tool_passes), tool_items_total
+
+
+def _find_codex_session_jsonl(session_id: str, sessions_dir: Optional[str] = None) -> Optional[str]:
+    """Fast pure-stdlib lookup for Codex CLI's authoritative rollout JSONL file (`~/.codex/sessions/YYYY/MM/DD/*<sid>*.jsonl`)."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None
+    base = sessions_dir or os.path.join(os.path.expanduser("~"), ".codex", "sessions")
+    if not os.path.isdir(base):
+        return None
+
+    # Fast path: check today & yesterday date folders first (< 1ms on Windows)
+    now_t = time.time()
+    checked_dirs = set()
+    for offset_sec in (0, -86400, 86400):
+        lt = time.localtime(now_t + offset_sec)
+        cand_dir = os.path.join(base, f"{lt.tm_year:04d}", f"{lt.tm_mon:02d}", f"{lt.tm_mday:02d}")
+        if cand_dir in checked_dirs or not os.path.isdir(cand_dir):
+            continue
+        checked_dirs.add(cand_dir)
+        try:
+            for fname in os.listdir(cand_dir):
+                if sid in fname and fname.endswith(".jsonl"):
+                    return os.path.join(cand_dir, fname)
+        except Exception:
+            continue
+
+    # Fallback bounded walk across ~/.codex/sessions (newest folders first)
+    try:
+        for root_d, dirs, files in os.walk(base):
+            dirs.sort(reverse=True)
+            for fname in files:
+                if sid in fname and fname.endswith(".jsonl"):
+                    return os.path.join(root_d, fname)
+    except Exception:
+        return None
+    return None
+
+
+def read_codex_session_turn_usage(
+    session_id: Optional[str],
+    *,
+    sessions_dir: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Read authoritative per-call `token_count` telemetry for the latest turn from Codex CLI's session JSONL.
+
+    Solves two real Codex CLI quirks (v5.8.1 P0-1):
+    1. `codex exec resume` emits cumulative session totals in `turn.completed.usage`, which previously caused
+       2x peak overestimates (`427K` vs real `211K`) and ~60% billing double-counting across resumed turns.
+    2. Stream wave-counting can over/under-estimate logical API calls by ~2x on bursty command runs.
+    Reading the session JSONL's `last_token_usage` / `total_token_usage` yields exact single-turn deltas and
+    ground-truth single-call `peak_context_tokens`.
+    """
+    if not session_id:
+        return None
+    fp = _find_codex_session_jsonl(str(session_id), sessions_dir=sessions_dir)
+    if not fp or not os.path.isfile(fp):
+        return None
+
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        return None
+
+    turns: List[Dict[str, Any]] = []
+    cur: Dict[str, Any] = {"events": [], "end_tot": None}
+    for ln in lines:
+        if not ln.strip():
+            continue
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            continue
+        if ev.get("type") != "event_msg":
+            continue
+        payload = ev.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        ptype = payload.get("type")
+        if ptype == "task_started":
+            if cur["events"]:
+                turns.append(cur)
+            cur = {"events": [], "end_tot": None}
+        elif ptype == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict):
+                continue
+            last_u = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else {}
+            tot_u = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else {}
+            lin = int(last_u.get("input_tokens") or 0)
+            lcac = int(last_u.get("cached_input_tokens") or 0)
+            lout = int(last_u.get("output_tokens") or 0)
+            tin = int(tot_u.get("input_tokens") or 0)
+            tcac = int(tot_u.get("cached_input_tokens") or 0)
+            tout = int(tot_u.get("output_tokens") or 0)
+            if lin <= 0 and tin <= 0:
+                continue
+            cur["events"].append((lin, lcac, lout, tin, tcac, tout))
+            cur["end_tot"] = (tin, tcac, tout)
+    if cur["events"]:
+        turns.append(cur)
+
+    if not turns:
+        return None
+
+    last_turn = turns[-1]
+    prev_end_tot = turns[-2]["end_tot"] if len(turns) >= 2 and turns[-2].get("end_tot") else None
+
+    # Deduplicate repeated identical total_token_usage heartbeats emitted between tool calls
+    uniq: List[Tuple[int, int, int, int, int, int]] = []
+    seen_tot = set()
+    for row in last_turn["events"]:
+        key = (row[3], row[4], row[5])
+        if key in seen_tot:
+            continue
+        seen_tot.add(key)
+        uniq.append(row)
+    if not uniq:
+        return None
+
+    real_calls = len(uniq)
+    real_peak = max(r[0] for r in uniq)
+    end_tin, end_tcac, end_tout = uniq[-1][3], uniq[-1][4], uniq[-1][5]
+
+    if prev_end_tot is not None:
+        base_tin, base_tcac, base_tout = prev_end_tot
+    else:
+        first = uniq[0]
+        base_tin = max(0, first[3] - first[0])
+        base_tcac = max(0, first[4] - first[1])
+        base_tout = max(0, first[5] - first[2])
+
+    turn_in = max(0, end_tin - base_tin) if end_tin >= base_tin else sum(r[0] for r in uniq)
+    turn_cac = max(0, end_tcac - base_tcac) if end_tcac >= base_tcac else sum(r[1] for r in uniq)
+    turn_out = max(0, end_tout - base_tout) if end_tout >= base_tout else sum(r[2] for r in uniq)
+    if turn_in == 0:
+        turn_in = sum(r[0] for r in uniq)
+    if turn_cac > turn_in:
+        turn_cac = turn_in
+
+    return {
+        "input_tokens": turn_in,
+        "cached_input_tokens": turn_cac,
+        "output_tokens": turn_out,
+        "total_tokens": turn_in + turn_out,
+        "peak_context_tokens": real_peak if real_peak > 0 else turn_in,
+        "internal_api_calls": real_calls,
+        "session_cumulative_input_tokens": end_tin,
+        "session_cumulative_cached_input_tokens": end_tcac,
+        "session_cumulative_output_tokens": end_tout,
+        "usage_is_cumulative_session": False,
+        "usage_telemetry_source": "codex_session_jsonl",
+    }
 
 
 def hidden_subprocess_kwargs(new_process_group: bool = False) -> Dict[str, Any]:
@@ -400,6 +593,7 @@ class CodexAdapter:
                     "fetched_at": raw.get("fetched_at"),
                     "client_version": raw.get("client_version"),
                 }
+                live_windows: Dict[str, int] = {}
                 for idx, m in enumerate(raw.get("models", [])):
                     slug = m.get("slug")
                     if not slug:
@@ -410,6 +604,10 @@ class CodexAdapter:
                         for lvl in m.get("supported_reasoning_levels", [])
                         if lvl.get("effort")
                     ]
+                    cw_raw = m.get("context_window") or m.get("max_input_tokens")
+                    cw_int = int(cw_raw) if isinstance(cw_raw, (int, float)) and int(cw_raw) >= 8_000 else None
+                    if cw_int:
+                        live_windows[slug] = cw_int
                     merged[slug] = {
                         "slug": slug,
                         "priority": int(m.get("priority", idx + 10)),
@@ -417,7 +615,11 @@ class CodexAdapter:
                         "description": m.get("description") or "",
                         "default_reasoning_effort": m.get("default_reasoning_level") or (efforts[0] if efforts else "low"),
                         "supported_reasoning_efforts": efforts,
+                        **({"context_window": cw_int} if cw_int else {}),
+                        **({"effective_context_window_percent": int(m["effective_context_window_percent"])} if isinstance(m.get("effective_context_window_percent"), (int, float)) else {}),
                     }
+                if live_windows:
+                    register_model_windows(live_windows)
             except Exception as exc:
                 cache_meta["error"] = str(exc)
 
@@ -434,6 +636,14 @@ class CodexAdapter:
             return (gen_rank, int(item.get("priority", 99)), slug)
 
         models: List[Dict[str, Any]] = sorted(merged.values(), key=_model_sort_key)
+        # Register highwater windows too and attach live auto-adaptation profile to every model entry
+        hw_wins = {m["slug"]: int(m["context_window"]) for m in models if m.get("slug") and isinstance(m.get("context_window"), int)}
+        if hw_wins:
+            register_model_windows(hw_wins)
+        for m in models:
+            prof = get_model_adaptation_profile(m.get("slug"), client="codex")
+            m["context_window"] = prof["window_tokens"]
+            m["model_profile"] = prof
         if hw_path and live_count > 0:
             try:
                 os.makedirs(os.path.dirname(hw_path), exist_ok=True)
@@ -947,6 +1157,17 @@ class CodexAdapter:
         with self._lock:
             self._active_procs.pop(key, None)
 
+        # v5.8.1 P0-1: Replace Codex's cumulative/estimated turn usage with authoritative per-call JSONL telemetry
+        if turn_completed and res_session_id:
+            exact_u = read_codex_session_turn_usage(res_session_id)
+            if exact_u:
+                prev_tools = usage_info.get("tool_items_completed") if isinstance(usage_info, dict) else None
+                usage_info = {**(usage_info if isinstance(usage_info, dict) else {}), **exact_u}
+                if prev_tools is not None:
+                    usage_info["tool_items_completed"] = prev_tools
+            elif isinstance(usage_info, dict) and usage_info and session_id:
+                usage_info["usage_is_cumulative_session"] = True
+
         aborted = bool(meta.get("abort_requested"))
         # Only treat stderr policy rejections as a fatal step block if the turn failed/exited non-zero
         # or produced no final output; intermediate rejected commands (e.g. Remove-Item) that the agent
@@ -966,17 +1187,34 @@ class CodexAdapter:
             except Exception:
                 pass
 
+        # v5.7.3 P0-A: Windows Codex CLI can exit non-zero during post-turn background teardown
+        # (e.g. model-refresh timeout) AFTER already emitting a complete `agent_message` + `turn.completed`
+        # with zero stream errors. Never discard a completed deliverable on benign post-turn shutdown exit!
+        benign_post_turn_exit = (
+            exit_code != 0
+            and turn_completed
+            and bool(response_text.strip())
+            and not aborted
+            and not policy_blocked
+            and not meta.get("watchdog_timed_out")
+            and not stream_error
+            and not session_missing_flag["value"]
+        )
+        eff_exit_code = 0 if benign_post_turn_exit else exit_code
+
         error_msg = stream_error
         if meta.get("watchdog_timed_out"):
             error_msg = f"watchdog_idle_timeout: 连续 {int(idle_timeout_sec)} 秒无流式响应，已自动中断保护"
-        elif not error_msg and exit_code != 0 and stderr_lines:
+        elif not error_msg and eff_exit_code != 0 and stderr_lines:
             error_msg = "\n".join(stderr_lines[-5:])
 
         accepted_final = dict(accepted_cfg)
         accepted_final["session_id"] = res_session_id
+        if benign_post_turn_exit:
+            accepted_final["post_turn_exit_code"] = exit_code
 
         partial_joined = partial_chunks[-1] if partial_chunks else response_text
-        succeeded_now = (not aborted) and (not policy_blocked) and exit_code == 0 and turn_completed
+        succeeded_now = (not aborted) and (not policy_blocked) and eff_exit_code == 0 and turn_completed
         err_kind: Optional[str] = None
         if not succeeded_now and not aborted:
             err_kind, _sig = classify_turn_error(error_msg, stderr_lines, events)
@@ -996,7 +1234,7 @@ class CodexAdapter:
             session_id=res_session_id,
             response_text=response_text,
             partial_text=partial_joined,
-            exit_code=exit_code,
+            exit_code=eff_exit_code,
             raw_events=events,
             stderr_lines=stderr_lines,
             error=error_msg,

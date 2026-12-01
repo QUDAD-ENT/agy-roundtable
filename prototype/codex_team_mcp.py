@@ -27,14 +27,149 @@ except Exception:
     pass
 
 
-def _fmt(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2)
+def _clip_str(val: Any, limit: int = 4000) -> str:
+    s = str(val or "")
+    if len(s) <= limit:
+        return s
+    return s[:limit] + f"\n…[已截断，原文共 {len(s)} 字符]"
+
+
+def _compact_task_for_mcp(task: Any, *, include_chat: bool = True, max_chat: int = 12) -> Any:
+    """Project a task object into a clean, bounded MCP response that preserves full conclusions
+    while stripping megabytes of redundant raw attempt logs so JSON-RPC frames never overflow."""
+    if not isinstance(task, dict):
+        return task
+    steps_brief = []
+    for s in task.get("steps") or []:
+        if not isinstance(s, dict):
+            continue
+        atts = s.get("attempts") or []
+        last_att = atts[-1] if atts and isinstance(atts[-1], dict) else {}
+        steps_brief.append(
+            {
+                "step_index": s.get("step_index"),
+                "stage_index": s.get("stage_index"),
+                "step_type": s.get("step_type"),
+                "round_label": s.get("round_label"),
+                "title": s.get("title"),
+                "member_id": s.get("member_id"),
+                "sandbox": s.get("sandbox"),
+                "status": s.get("status"),
+                "worker_session_id": s.get("worker_session_id"),
+                "blocking_reason": s.get("blocking_reason"),
+                "attempt_count": len(atts),
+                "result_len": len(str(s.get("latest_result_text") or "")),
+                "result_preview": _clip_str(s.get("latest_result_text") or "", 600),
+                "usage": last_att.get("usage"),
+            }
+        )
+    out: Dict[str, Any] = {
+        "id": task.get("id"),
+        "title": task.get("title"),
+        "status": task.get("status"),
+        "execution_mode": task.get("execution_mode") or task.get("dispatch_mode"),
+        "project_path": task.get("project_path"),
+        "sandbox": task.get("sandbox"),
+        "add_dirs": task.get("add_dirs"),
+        "blocking_reason": task.get("blocking_reason"),
+        "pending_questions": task.get("pending_questions"),
+        "context_stats": task.get("context_stats"),
+        "steps": steps_brief,
+        "summary": _clip_str(task.get("summary") or "", 12000),
+        "chat_count": len(task.get("chat_room") or []) if task.get("chat_room") is not None else task.get("chat_count", 0),
+        "updated_at": task.get("updated_at"),
+    }
+    if include_chat and isinstance(task.get("chat_room"), list):
+        recent_chat = []
+        for cm in task["chat_room"][-max_chat:]:
+            if not isinstance(cm, dict):
+                continue
+            per_lim = 8000 if cm.get("kind") == "deliverable" else 2200
+            recent_chat.append(
+                {
+                    "id": cm.get("id"),
+                    "step_index": cm.get("step_index"),
+                    "kind": cm.get("kind"),
+                    "round_label": cm.get("round_label"),
+                    "sender_id": cm.get("sender_id"),
+                    "sender_name": cm.get("sender_name"),
+                    "to_member_id": cm.get("to_member_id"),
+                    "content": _clip_str(cm.get("content") or "", per_lim),
+                }
+            )
+        out["recent_chat"] = recent_chat
+    return out
+
+
+def _compact_state_for_mcp(st: Any) -> Any:
+    """Keep `team_status()` compact (< 30 KB) even when team_state.json exceeds 10 MB across 30+ tasks."""
+    if not isinstance(st, dict):
+        return st
+    members_brief: Dict[str, Any] = {}
+    for mid, m in (st.get("members") or {}).items():
+        if not isinstance(m, dict):
+            continue
+        members_brief[mid] = {
+            "id": m.get("id") or mid,
+            "name": m.get("name"),
+            "role": m.get("role"),
+            "client": m.get("client"),
+            "model": m.get("model"),
+            "reasoning_effort": m.get("reasoning_effort"),
+            "sandbox": m.get("sandbox"),
+            "status": m.get("status"),
+            "live_activity": m.get("live_activity"),
+            "backup_of": m.get("backup_of"),
+            "session_id": m.get("session_id"),
+        }
+    active_id = st.get("active_task_id")
+    tasks_raw = list(st.get("tasks") or [])
+    tasks_brief = []
+    for t in tasks_raw[-15:]:
+        if not isinstance(t, dict):
+            continue
+        if t.get("id") == active_id or t.get("status") in ("running", "queued", "awaiting_user", "needs_ruling"):
+            tasks_brief.append(_compact_task_for_mcp(t, include_chat=False))
+        else:
+            tasks_brief.append(
+                {
+                    "id": t.get("id"),
+                    "title": t.get("title"),
+                    "status": t.get("status"),
+                    "execution_mode": t.get("execution_mode") or t.get("dispatch_mode"),
+                    "project_path": t.get("project_path"),
+                    "step_count": len(t.get("steps") or []),
+                    "chat_count": t.get("chat_count") if t.get("chat_count") is not None else len(t.get("chat_room") or []),
+                    "blocking_reason": t.get("blocking_reason"),
+                    "updated_at": t.get("updated_at"),
+                }
+            )
+    return {
+        "schema_version": st.get("schema_version"),
+        "state_rev": st.get("state_rev"),
+        "paused": st.get("paused"),
+        "active_task_id": active_id,
+        "binding": st.get("binding"),
+        "settings": st.get("settings"),
+        "members": members_brief,
+        "total_tasks": len(tasks_raw),
+        "recent_tasks": tasks_brief,
+    }
+
+
+def _fmt(data: Any, *, max_chars: int = 160_000) -> str:
+    txt = json.dumps(data, ensure_ascii=False, indent=2)
+    if len(txt) > max_chars:
+        txt = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    if len(txt) > max_chars:
+        txt = txt[: max_chars - 80] + f'\n... [truncated {len(txt)} chars for MCP JSON-RPC frame safety]'
+    return txt
 
 
 @mcp.tool()
 def team_status() -> str:
     """获取当前绑定的项目路径、总管会话、全体角色与成员状态、排队及运行中任务列表。"""
-    return _fmt(_client.get_state())
+    return _fmt(_compact_state_for_mcp(_client.get_state(slim=True)))
 
 
 @mcp.tool()
@@ -105,7 +240,7 @@ def team_dispatch_task(
     res = _client.create_task(**payload)["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()
@@ -129,7 +264,7 @@ def team_interject_chat(
     )["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()
@@ -138,7 +273,7 @@ def team_followup(task_id: str, prompt: str, wait: bool = True) -> str:
     res = _client._request("POST", "/api/tasks/followup", {"task_id": task_id, "prompt": prompt})["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()
@@ -163,7 +298,7 @@ def team_answer_questions(
     )["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()
@@ -189,7 +324,7 @@ def team_submit_ruling(
     )["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()
@@ -207,7 +342,7 @@ def team_reassign_step(task_id: str, step_index: int, new_member_id: str, reason
     )["task"]
     if wait:
         res = _client.wait_for_task(res["id"])
-    return _fmt(res)
+    return _fmt(_compact_task_for_mcp(res))
 
 
 @mcp.tool()

@@ -1,21 +1,21 @@
 {
-  "version": "5.7.2",
-  "server_rev": 24,
-  "release_date": "2026-11-25",
+  "version": "5.8.1",
+  "server_rev": 27,
+  "release_date": "2026-12-01",
   "repo": "QUDAD-ENT/agy-roundtable",
-  "release_url": "https://github.com/QUDAD-ENT/agy-roundtable/releases/tag/v5.7.2",
-  "title_zh": "AGY Roundtable v5.7.2 — 超长上下文零打断协同升级（跨轮全员热会话 Delta 复用 · 公平配额零误剪 · 协商 6.5K 原文保真 · 彻底消除 Antigravity 左侧空项目）",
-  "title_en": "AGY Roundtable v5.7.2 — Uninterrupted Ultra-Long Context & Clean Sidebar Release (Full-Squad Cross-Round Delta Reuse, Zero-Clip Fair Budgeting, 6.5K Consult Fidelity & Zero Empty Antigravity Projects)",
+  "release_url": "https://github.com/QUDAD-ENT/agy-roundtable/releases/tag/v5.8.1",
+  "title_zh": "AGY Roundtable v5.8.1 — 圆桌深度修复（Codex/AGY 精确增量记账 · 人类裁定零截断 · 协商初稿零丢评 · 弹性全轮直通与防误滚转）",
+  "title_en": "AGY Roundtable v5.8.1 — Deep Roundtable Hardening (Exact Codex JSONL / AGY Delta Usage, Unclipped Human Rulings, Anti-Loss Consult Folding, Resilient Synthesis Pass-Through & False-Rollover Fix)",
   "highlights_zh": [
-    "彻底消除 Antigravity 2.0 左侧栏自动冒出「空项目」：移除 `agy_adapter.py` 中触发幽灵项目的 `--new-project` 回退逻辑，遇 `empty conversation id` 直接走干净退避重试，配合 `--add-dir` 在 CLI 默认隔离区无污染读写任意课题目录",
-    "多轮超长上下文 100% 完整评审、零漏人零误剪：按模型真实窗口（Gemini 4 1M / GPT-6.2 272K）自适应扩展讨论与终稿预算至 72K–96K，修复公平注水配额 `-72` 偏移（总长未超预算时 100% 逐字原样送达），L0 优先保护窗扩至 10 条且跳过已折叠协商初稿",
-    "圆桌跨轮全员热会话 Delta 复用与精准水位遥测：修复 Codex 多波次并行命令缺失 `reasoning` 时的 API 轮次误折叠（改为并发在途工具 `0 → 1` 跃迁计数），消除 90% 虚假水位钳位与虚假换乘，实现第 2 轮全员（Codex + Antigravity）无缝热复用，单次完整圆桌耗时缩短约 25%",
-    "增强 `@team_consult` 跨席核验与状态库瘦身：队友协商回复原文直通上限提至 6.5K（超长时同时保留首段判定、核心锚点与尾段纠偏建议），自动折叠协商前旧草稿，并无损去重 `team_state.json` 瘦身约 40%~65%"
+    "Codex/AGY 续聊精确增量记账 (P0-1)：Codex 完结后直读 `~/.codex/sessions/*.jsonl` 权威 `last_token_usage` 拿到 100% 精确峰值与单轮增量；Codex 兜底与 Antigravity `--resume`/多轮 `@team_consult` 自动做会话累计去重，消除 2× 峰值虚报、60% Token 重复累加与 `total_tokens`/耗时覆盖矛盾",
+    "协商初稿防丢评双保险 (P0-2)：`@team_consult` 回流强制要求输出自包含完整定稿；若模型仍只输出简短补遗（<72% 初稿长度），自动提取初稿中未被终稿覆盖的跨席位互评与 BLOCKING 要点随终稿上下文保留，彻底杜绝观点蒸发",
+    "人类裁定永不截断 (P0-3)：`seal_round_snapshot` 与 `compile_turn_prompt` 将所有 `user_choice` / `user_interjection` / `ruling` 置顶原文保留并豁免快照吞没，杜绝在状态卡里被拦腰截断半个字",
+    "弹性 P3 全轮直通与防误滚转 (P0-4 & P1-5~7 & P2-8)：终稿预算宽裕时允许 1.38× 遮蔽水满弹性直通（不再因单席偏长一票否决整轮 Stage 1）；修复 `pua_passthrough` 污染 `prefix_sha256` 及隐藏 Thinking Token 虚高水位导致的误滚转；给用户答复续跑追加当前席位/轮次边界锚定；按实际支持缓存的引擎精确计算 `cache_hit_ratio` 并过滤历史替补残影"
   ],
   "highlights_en": [
-    "Eliminates ghost empty projects in the Antigravity 2.0 desktop sidebar: removed the `--new-project` fallback in `agy_adapter.py`; transient `empty conversation id` errors now recover via clean backoff retries while `--add-dir` grants target workspace access without polluting the sidebar",
-    "Uninterrupted multi-round peer review with zero dropped speakers & zero spurious clipping: adaptive 72K–96K L0 budgets for 272K/1M models, fixed `-72` water-fill offset for 100% verbatim delivery whenever messages fit, and expanded 10-slot live priority window excluding folded drafts",
-    "Full-squad cross-round hot Delta session reuse & exact peak telemetry: replaced Codex tool-batch counting with `0 -> 1` in-flight burst tracking (immune to omitted `reasoning` events), eliminating false 90% clamps & rollovers and cutting real 2-round wall-clock time by ~25%",
-    "Higher-fidelity `@team_consult` & leaner persistence: verbatim peer consult reply limit raised to 6.5K chars with anchor+tail-preserving compression, automatic superseded pre-consult draft folding, and lossless `team_state.json` deduplication"
+    "Exact Codex JSONL & AGY Resume Delta Accounting (P0-1): reads authoritative `last_token_usage` from `~/.codex/sessions/*.jsonl` for exact peak context & turn billing deltas, and de-accumulates resumed AGY/Codex/multi-consult usage & durations cleanly",
+    "Anti-Loss `@team_consult` Folding (P0-2): enforces self-contained final deliverables after peer consultation and automatically preserves unmerged cross-review sections/BLOCKING critiques when a post-consult reply shrinks into a short addendum",
+    "Unclipped Human Directives (P0-3): `user_choice`, `user_interjection`, and `ruling` messages are preserved verbatim in snapshot `goal_and_rulings` and pinned across snapshots in `compile_turn_prompt`",
+    "Resilient Synthesis Pass-Through, False-Rollover Fix & Telemetry Hygiene (P0-4, P1-5..7, P2-8): graceful 1.38x masked water-fill full-round pass-through for Synthesis, `prefix_sha256` preservation across `pua_passthrough`, visible-output-capped rollover occupancy, seat/round anchoring on user answer resume, accurate cache-eligible `cache_hit_ratio`, and standby roster backup filtering"
   ]
 }

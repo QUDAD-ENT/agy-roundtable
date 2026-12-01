@@ -103,9 +103,9 @@ class TeamRuntimeClient:
             time.sleep(0.2)
         raise RuntimeError("无法自动启动或连接 127.0.0.1:8765 协作运行时服务")
 
-    def get_state(self) -> Dict[str, Any]:
+    def get_state(self, slim: bool = False) -> Dict[str, Any]:
         self._request("POST", "/api/coordinator/heartbeat", {"source": "antigravity_cli"})
-        return self._request("GET", "/api/state")
+        return self._request("GET", "/api/state?slim=1" if slim else "/api/state")
 
     def get_models(self, refresh: bool = False) -> Dict[str, Any]:
         return self._request("GET", f"/api/models?refresh={'1' if refresh else '0'}", timeout=20.0)

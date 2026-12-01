@@ -503,15 +503,49 @@ class SidebarHandler(BaseHTTPRequestHandler):
         try:
             if route in ("/", "/index.html"):
                 html_path = os.path.join(PROTO_DIR, "sidebar_panel.html")
-                with open(html_path, "rb") as f:
-                    content = f.read()
-                self._send_raw_bytes(200, content, "text/html; charset=utf-8")
+                with open(html_path, "r", encoding="utf-8") as f:
+                    html_src = f.read()
+                # v5.8.1: Dynamically inject live APP_VERSION & SERVER_REV from VERSION.json so freshly
+                # loaded browser tabs NEVER drift out of sync with the server or loop the upgrade modal!
+                html_src = re.sub(
+                    r"const\s+CLIENT_APP_VERSION\s*=\s*'[^']*';",
+                    f"const CLIENT_APP_VERSION = '{APP_VERSION}';",
+                    html_src,
+                    count=1,
+                )
+                html_src = re.sub(
+                    r"const\s+CLIENT_SERVER_REV\s*=\s*\d+;",
+                    f"const CLIENT_SERVER_REV = {SERVER_REV};",
+                    html_src,
+                    count=1,
+                )
+                html_src = re.sub(
+                    r'(<button[^>]*id="btn-ver-pill"[^>]*>)v[0-9.]+(</button>)',
+                    rf"\g<1>v{APP_VERSION}\g<2>",
+                    html_src,
+                    count=1,
+                )
+                self._send_raw_bytes(
+                    200,
+                    html_src.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    extra_headers={"X-App-Version": APP_VERSION, "X-Server-Rev": str(SERVER_REV)},
+                )
             elif route == "/favicon.ico":
                 self.send_response(204)
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             elif route == "/api/health":
+                snap_h = ORCHESTRATOR.store.snapshot()
+                running_steps_cnt = sum(
+                    1
+                    for t_h in (snap_h.get("tasks") or [])
+                    for s_h in (t_h.get("steps") or [])
+                    if s_h.get("status") == "running"
+                )
+                with ORCHESTRATOR._sched_lock:
+                    active_workers_cnt = len(ORCHESTRATOR._running_attempts)
                 self._send_json(
                     200,
                     {
@@ -521,6 +555,8 @@ class SidebarHandler(BaseHTTPRequestHandler):
                         "app_version": APP_VERSION,
                         "server_rev": SERVER_REV,
                         "state_rev": ORCHESTRATOR.store.get_rev(),
+                        "active_running_steps": running_steps_cnt,
+                        "active_worker_threads": active_workers_cnt,
                         "repo": _LOCAL_VER.get("repo", ""),
                     },
                 )

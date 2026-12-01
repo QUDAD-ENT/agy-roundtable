@@ -41,44 +41,219 @@ def _get_blob_base_root() -> str:
     return os.path.join(tempfile.gettempdir(), "team_blobs")
 
 
-# ==================== MODEL CONTEXT WINDOWS & TOKEN ESTIMATION ====================
+# ==================== DYNAMIC MODEL CONTEXT WINDOWS & AUTO-ADAPTATION ====================
+
+import threading as _ce_threading
 
 MODEL_CONTEXT_WINDOWS: Dict[str, int] = {
-    "gpt-6.2-sol": 272_000,
+    "gpt-6.2-sol": 500_000,
     "gpt-6.2-astra": 272_000,
+    "gpt-6.1-sol": 500_000,
     "gpt-6.1": 200_000,
-    "gpt-6": 200_000,
-    "gpt-5.6": 200_000,
+    "gpt-6-astra": 272_000,
+    "gpt-6-sol": 272_000,
+    "gpt-6-luna": 272_000,
+    "gpt-6": 272_000,
+    "gpt-5.6-sol": 272_000,
+    "gpt-5.6": 272_000,
     "gpt-5.4": 200_000,
+    "gpt-reserve": 272_000,
+    "codex-auto-review": 272_000,
+    "gpt-oss-120b": 128_000,
     "claude-opus-5-5": 200_000,
+    "claude-sonnet-5-5": 200_000,
     "claude-sonnet-4-6": 200_000,
     "claude-opus-4-6": 200_000,
     "gemini-4-neon": 1_000_000,
     "gemini-4-carbon": 1_000_000,
+    "gemini-4-argon": 1_000_000,
     "gemini-4-hydrogen": 1_000_000,
+    "gemini-pro-orchestrator": 1_000_000,
+    "gemini-3.8-flash": 1_000_000,
     "gemini-3": 1_000_000,
     "gemini-2.5": 1_000_000,
 }
 CONSERVATIVE_FALLBACK_WINDOW = 64_000
 
+_DYNAMIC_WINDOWS_LOCK = _ce_threading.Lock()
+_DYNAMIC_MODEL_WINDOWS: Dict[str, int] = {}
+_DYNAMIC_WINDOWS_BOOTSTRAPPED = False
+
+
+def register_model_windows(mapping: Dict[str, int]) -> int:
+    """Register live model context windows discovered from CLI metadata (e.g. ~/.codex/models_cache.json)."""
+    if not isinstance(mapping, dict):
+        return 0
+    added = 0
+    with _DYNAMIC_WINDOWS_LOCK:
+        for slug, win in mapping.items():
+            key = str(slug or "").strip().lower()
+            try:
+                val = int(win)
+            except Exception:
+                continue
+            if key and val >= 8_000:
+                _DYNAMIC_MODEL_WINDOWS[key] = val
+                added += 1
+    return added
+
+
+def _bootstrap_dynamic_windows_once() -> None:
+    """Lazily read local CLI model caches once so newly released models auto-adapt without code edits."""
+    global _DYNAMIC_WINDOWS_BOOTSTRAPPED
+    with _DYNAMIC_WINDOWS_LOCK:
+        if _DYNAMIC_WINDOWS_BOOTSTRAPPED:
+            return
+        _DYNAMIC_WINDOWS_BOOTSTRAPPED = True
+    candidates = [
+        os.path.expanduser(r"~/.codex/models_cache.json"),
+        os.path.join(os.path.dirname(_get_blob_base_root()), "codex_models_highwater.json"),
+    ]
+    found: Dict[str, int] = {}
+    for path in candidates:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw = json.load(f)
+            models = raw.get("models") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                slug = str(m.get("slug") or "").strip().lower()
+                cw = m.get("context_window") or m.get("max_input_tokens")
+                if slug and isinstance(cw, (int, float)) and int(cw) >= 8_000 and slug not in found:
+                    found[slug] = int(cw)
+        except Exception:
+            continue
+    if found:
+        register_model_windows(found)
+
 
 def get_model_context_window(model_slug: Optional[str]) -> Tuple[int, str]:
-    """Return (context_window_tokens, source_label) for a model slug."""
+    """Return (context_window_tokens, source_label) with live CLI metadata taking priority over static defaults."""
     low = str(model_slug or "").strip().lower()
     if not low:
         return CONSERVATIVE_FALLBACK_WINDOW, "conservative_fallback"
+    _bootstrap_dynamic_windows_once()
+    with _DYNAMIC_WINDOWS_LOCK:
+        if low in _DYNAMIC_MODEL_WINDOWS:
+            return _DYNAMIC_MODEL_WINDOWS[low], "live_cli_metadata"
+        for prefix, win in sorted(_DYNAMIC_MODEL_WINDOWS.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if low.startswith(prefix):
+                return win, "live_cli_prefix"
     if low in MODEL_CONTEXT_WINDOWS:
         return MODEL_CONTEXT_WINDOWS[low], "known_model"
-    for prefix, win in MODEL_CONTEXT_WINDOWS.items():
+    for prefix, win in sorted(MODEL_CONTEXT_WINDOWS.items(), key=lambda kv: len(kv[0]), reverse=True):
         if low.startswith(prefix):
             return win, "known_model_prefix"
     if "gemini" in low:
         return 1_000_000, "family_default"
     if "claude" in low:
         return 200_000, "family_default"
-    if "gpt-" in low or low.startswith("o3") or low.startswith("o4"):
-        return 200_000, "family_default"
+    if any(k in low for k in ("gpt-oss", "llama", "qwen", "deepseek", "mistral", "mixtral")):
+        return 128_000, "family_default"
+    if "gpt-" in low or low.startswith(("o3", "o4", "codex")):
+        return 272_000, "family_default"
     return CONSERVATIVE_FALLBACK_WINDOW, "conservative_fallback"
+
+
+def infer_model_dialect_family(client: str, model_slug: Optional[str]) -> Tuple[str, str]:
+    """Classify any existing or future model slug into its optimal collaboration dialect family."""
+    low_m = str(model_slug or "").strip().lower()
+    low_c = str(client or "").strip().lower()
+    if "claude" in low_m:
+        return "claude", "Claude 批判审稿"
+    if "hydrogen" in low_m or "flash" in low_m:
+        return "gemini_fast", "Gemini 极速勘察"
+    if "carbon" in low_m:
+        return "gemini_visual", "Gemini 视觉绘图"
+    if "orchestrator" in low_m:
+        return "gemini_orchestrator", "Gemini 编排统筹"
+    if "gemini" in low_m or (low_c == "antigravity" and "oss" not in low_m and "gpt" not in low_m):
+        return "gemini_flagship", "Gemini 广域综合"
+    if "auto-review" in low_m or "review" in low_m:
+        return "codex_review", "Codex 红队审查"
+    if "astra" in low_m:
+        return "gpt_astra", "GPT-Astra 高密执行"
+    if any(k in low_m for k in ("gpt-oss", "llama", "qwen", "deepseek")):
+        return "open_weight", "开源模型结构化分析"
+    return "gpt_sol", "Codex/GPT 工具核验"
+
+
+def compute_adaptive_budgets(
+    window_tokens: int,
+    step_type: str = "discussion",
+    cfg: Optional["ContextBudgetConfig"] = None,
+) -> Dict[str, Any]:
+    """Continuously adapt L0/L1/L2 prompt budgets & verbatim thresholds to ANY model context window (32K..2M+)."""
+    win = max(16_000, int(window_tokens or CONSERVATIVE_FALLBACK_WINDOW))
+    st_low = (step_type or "execution").strip().lower()
+    is_syn = st_low in ("synthesis", "fact_check")
+
+    if win >= 900_000:
+        l0_syn, l0_disc, l1_c, l2_c, syn_ratio = 115_000, 80_000, 28_000, 12_000, 0.92
+    elif win >= 450_000:
+        l0_syn, l0_disc, l1_c, l2_c, syn_ratio = 96_000, 76_000, 24_000, 11_000, 0.90
+    elif win >= 250_000:
+        l0_syn, l0_disc, l1_c, l2_c, syn_ratio = 80_000, 72_000, 20_000, 9_500, 0.88
+    elif win >= 180_000:
+        l0_syn, l0_disc, l1_c, l2_c, syn_ratio = 68_000, 60_000, 18_000, 9_000, 0.88
+    elif win >= 100_000:
+        l0_syn, l0_disc, l1_c, l2_c, syn_ratio = 52_000, 44_000, 14_000, 7_500, 0.85
+    else:
+        l0_syn = max(16_000, min(40_000, int(win * 0.55)))
+        l0_disc = max(14_000, min(32_000, int(win * 0.45)))
+        l1_c = max(9_000, min(14_000, int(win * 0.25)))
+        l2_c = max(5_500, min(7_500, int(win * 0.14)))
+        syn_ratio = 0.82
+
+    if cfg is not None and cfg.explicit_budget:
+        l0_sel = cfg.max_prompt_chars
+        l1_sel = cfg.l1_prompt_chars
+        l2_sel = cfg.l2_prompt_chars
+    else:
+        l0_sel = l0_syn if is_syn else l0_disc
+        l1_sel = l1_c
+        l2_sel = l2_c
+
+    win_char_cap = max(9_000, int(win * 1.4))
+    return {
+        "l0_budget_chars": min(l0_sel, win_char_cap),
+        "l0_discussion_budget": min(l0_disc, win_char_cap),
+        "l0_synthesis_budget": min(l0_syn, win_char_cap),
+        "l1_budget_chars": min(l1_sel, win_char_cap),
+        "l2_budget_chars": min(l2_sel, win_char_cap),
+        "max_per_msg_l0": min(32_000, max(12_000, int(min(l0_sel, win_char_cap) * 0.40))),
+        "synthesis_verbatim_ratio": syn_ratio,
+        "win_char_cap": win_char_cap,
+    }
+
+
+def get_model_adaptation_profile(
+    model_slug: Optional[str],
+    client: str = "",
+    step_type: str = "discussion",
+    cfg: Optional["ContextBudgetConfig"] = None,
+) -> Dict[str, Any]:
+    """Return the unified auto-adaptation profile for any model slug (shared by runtime, telemetry, and UI)."""
+    win, src = get_model_context_window(model_slug)
+    budgets = compute_adaptive_budgets(win, step_type=step_type, cfg=cfg)
+    d_fam, d_lbl = infer_model_dialect_family(client, model_slug)
+    return {
+        "model": str(model_slug or ""),
+        "client": str(client or ""),
+        "window_tokens": win,
+        "window_source": src,
+        "dialect_family": d_fam,
+        "dialect_label": d_lbl,
+        "l0_discussion_budget": budgets["l0_discussion_budget"],
+        "l0_synthesis_budget": budgets["l0_synthesis_budget"],
+        "l1_budget_chars": budgets["l1_budget_chars"],
+        "l2_budget_chars": budgets["l2_budget_chars"],
+        "max_per_msg_l0": budgets["max_per_msg_l0"],
+        "synthesis_verbatim_ratio": budgets["synthesis_verbatim_ratio"],
+    }
 
 
 def estimate_tokens(text: Optional[str]) -> int:
@@ -139,7 +314,7 @@ def normalize_usage(
         else _pick_int("internal_api_calls", "api_calls", "num_turns", "tool_batches")
     )
     calls = max(1, int(calls or 1))
-    if tot is None and inp is not None and outp is not None:
+    if inp is not None and outp is not None and (tot is None or tot < inp):
         tot = inp + outp
 
     est_in = int(math.ceil(prompt_chars / 2.2)) if prompt_chars > 0 else 0
@@ -164,7 +339,7 @@ def normalize_usage(
             peak_ctx = int(win_tok * 0.90)
             peak_clamped = True
 
-    return {
+    out_dict: Dict[str, Any] = {
         "input_tokens": inp,
         "billing_input_tokens": inp,
         "peak_context_tokens": peak_ctx,
@@ -178,6 +353,17 @@ def normalize_usage(
         "cache_hit_ratio": cache_ratio,
         "has_provider_usage": inp is not None or outp is not None,
     }
+    for extra_k in (
+        "usage_is_cumulative_session",
+        "usage_telemetry_source",
+        "session_cumulative_input_tokens",
+        "session_cumulative_cached_input_tokens",
+        "session_cumulative_output_tokens",
+        "turn_duration_seconds",
+    ):
+        if extra_k in u and u[extra_k] is not None:
+            out_dict[extra_k] = u[extra_k]
+    return out_dict
 
 
 # ==================== STRUCTURED-FIRST ERROR CLASSIFIER ====================
@@ -603,6 +789,7 @@ def seal_round_snapshot(
     all_numerics: List[str] = []
     seen_num: set = set()
     positions: List[str] = []
+    human_directives: List[str] = []
     consult_verdicts: List[str] = []
     masked_refs: List[Dict[str, Any]] = []
 
@@ -613,6 +800,20 @@ def seal_round_snapshot(
         sender = str(ev.get("sender_name") or ev.get("sender_id") or "agent")
         kind = str(ev.get("kind") or "speech")
         ev_id = str(ev.get("id") or "")
+
+        # v5.8.1 P0-3: Never truncate human directives (`user_choice`, `user_interjection`, `ruling`) to 230-char
+        # head/tail snippets! Keep them verbatim (up to 1,800 chars) in `goal_and_rulings` & snapshot header.
+        if kind in ("user_choice", "user_interjection", "ruling"):
+            clean_dir = content.strip()
+            if clean_dir:
+                human_directives.append(f"[{kind}] {clean_dir[:1800]}")
+            anc = extract_deterministic_anchors(content, source_event_id=ev_id)
+            for nm in anc["numeric_claims"]:
+                nm_clip = nm[:140]
+                if nm_clip not in seen_num and len(all_numerics) < 12:
+                    seen_num.add(nm_clip)
+                    all_numerics.append(nm_clip)
+            continue
 
         masked_txt, refs = mask_observation_blocks(content, blob_store)
         masked_refs.extend(refs)
@@ -660,6 +861,8 @@ def seal_round_snapshot(
     lines_md: List[str] = [
         f"### [不可变轮次状态卡 · Stage {stage_index}" + (f" ({round_label})" if round_label else "") + f" · cutoff_seq={cutoff_seq}]",
     ]
+    if human_directives:
+        lines_md.append("**人类负责人已拍板裁定（必须严格遵守，原文保留）**：\n" + "\n".join(f"- {hd}" for hd in human_directives[-4:]))
     if positions:
         lines_md.append("**各席位核心立场**：\n" + "\n".join(positions[:8]))
     if all_blockers:
@@ -688,7 +891,7 @@ def seal_round_snapshot(
         "cutoff_seq": cutoff_seq,
         "event_ids": [str(ev.get("id") or "") for ev in visible_events],
         "immutable": True,
-        "goal_and_rulings": rulings_lines,
+        "goal_and_rulings": human_directives + rulings_lines,
         "unresolved_blockers": all_blockers,
         "locked_anchors": {"file_refs": all_files, "numeric_claims": all_numerics},
         "positions_and_verdicts": positions + consult_verdicts,
@@ -956,6 +1159,69 @@ clip_preserve_ends = _clip_preserve_ends
 clip_preserve_anchors = _clip_preserve_anchors
 
 
+def extract_unmerged_draft_digest(
+    draft_text: str,
+    final_text: str,
+    *,
+    max_chars: int = 2600,
+) -> str:
+    """v5.8.1 P0-2: Guard against post-consult addendum shrinkage!
+
+    When an agent writes a substantive multi-peer cross-review (`draft_text`, e.g. 5.6K chars),
+    triggers `@team_consult`, and then replies with only a narrow post-consult addendum (`final_text`,
+    e.g. 3.1K chars covering only the consulted question), deterministically extract the unmerged
+    sections/peer critiques/BLOCKING points from `draft_text` so Synthesis never loses them!
+    Returns "" when `final_text` is already self-contained.
+    """
+    d = str(draft_text or "").strip()
+    f = str(final_text or "").strip()
+    if len(d) < 1200 or not f:
+        return ""
+
+    # Quick self-contained check: if final is at least 72% as long as draft, assume it already incorporated the draft
+    if len(f) >= int(len(d) * 0.72):
+        return ""
+
+    f_low = f.lower()
+    # Split draft into Markdown heading sections
+    sec_re = re.compile(r"(?m)^(#{1,3}\s+.+)$")
+    matches = list(sec_re.finditer(d))
+    kept_blocks: List[str] = []
+
+    if matches:
+        for i, m in enumerate(matches):
+            h_line = m.group(1).strip()
+            body_start = m.end()
+            body_end = matches[i + 1].start() if i + 1 < len(matches) else len(d)
+            sec_body = d[body_start:body_end].strip()
+            if not sec_body or len(sec_body) < 40:
+                continue
+            # Check whether this section's heading keywords or peer IDs already appear in final_text
+            h_clean = re.sub(r"[#*_`：:，,、。（）()\[\]\s]+", " ", h_line).strip()
+            h_tokens = [tok for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[a-zA-Z0-9_]{3,}", h_clean.lower()) if tok not in ("第", "结论", "证据", "台账", "交付")]
+            sec_peers = set(re.findall(r"\b(?:codex|agy)_[a-z0-9_]+\b", (h_line + "\n" + sec_body).lower()))
+            unmerged_peers = [p for p in sec_peers if p not in f_low]
+            covered_toks = sum(1 for tok in h_tokens if tok in f_low)
+            title_covered = bool(h_tokens) and (covered_toks / len(h_tokens) >= 0.65)
+            if not title_covered or unmerged_peers:
+                clip_sec = sec_body[:750] + ("…" if len(sec_body) > 750 else "")
+                kept_blocks.append(f"{h_line}\n{clip_sec}")
+    else:
+        # Unstructured prose fallback: preserve anchors & unmerged lines
+        anc = extract_deterministic_anchors(d)
+        for bl in anc["blocking_lines"][:6]:
+            if bl[:36].lower() not in f_low:
+                kept_blocks.append(f"- {bl}")
+
+    if not kept_blocks:
+        return ""
+
+    combined = "\n\n".join(kept_blocks)
+    if len(combined) > max_chars:
+        combined = _clip_preserve_anchors(combined, max_chars, raw_text=d)
+    return combined.strip()
+
+
 def _waterfill_budgets(lengths: List[int], total_budget: int, min_floor: int = 1200, max_cap: int = 14000) -> List[int]:
     """Fair water-fill budget allocator: short items take only what they need; surplus redistributes evenly to longer peers."""
     n = len(lengths)
@@ -1033,23 +1299,13 @@ def compile_turn_prompt(
 
     level = compression_level if compression_level in ("L0", "L1", "L2") else "L0"
     window_tokens, window_source = get_model_context_window(model_slug)
+    adapt_budgets = compute_adaptive_budgets(window_tokens, step_type=step_type, cfg=cfg)
     if level == "L0":
-        if cfg.explicit_budget:
-            budget_chars = cfg.max_prompt_chars
-        else:
-            st_low = (step_type or "execution").strip().lower()
-            if window_tokens >= 900_000:
-                budget_chars = 96_000 if st_low in ("synthesis", "fact_check") else 72_000
-            elif window_tokens >= 250_000:
-                budget_chars = 80_000 if st_low in ("synthesis", "fact_check") else 72_000
-            else:
-                budget_chars = cfg.max_prompt_chars
+        effective_budget = adapt_budgets["l0_budget_chars"]
+    elif level == "L1":
+        effective_budget = adapt_budgets["l1_budget_chars"]
     else:
-        budget_chars = cfg.l1_prompt_chars if level == "L1" else cfg.l2_prompt_chars
-
-    # Never let budget exceed 60% of model's context window in characters
-    win_char_cap = int(window_tokens * 1.4)
-    effective_budget = min(budget_chars, max(9_000, win_char_cap))
+        effective_budget = adapt_budgets["l2_budget_chars"]
 
     # Determine whether we can use Resumed-Session Delta Mode (M1)
     has_seen_set = isinstance(session_metric, dict) and isinstance(session_metric.get("seen_msg_ids"), list) and len(session_metric.get("seen_msg_ids") or []) > 0
@@ -1092,6 +1348,8 @@ def compile_turn_prompt(
             p0_tail_blocks.append(pb.strip())
 
     # Assemble Zone A + Zone B static prefix (or concise 1-line anchor if Delta Mode)
+    synthesis_full_verbatim = False
+    synthesis_verbatim_mode = "none"
     if can_delta:
         head_blocks = [
             f"【同会话增量帧 Delta Frame · prefix={prefix_sha256} · 沿用已建立身份/规则与完整纪要 {room_md_path}】"
@@ -1124,15 +1382,73 @@ def compile_turn_prompt(
     else:
         head_blocks = [zone_a_text] + [b for b in zone_b_static_blocks if b and b.strip()]
         used_snaps = usable_snapshots
-        if used_snaps and level == "L0":
-            uncovered = [cm for cm in visible_msgs if str(cm.get("id") or "") not in covered_cutoff_ids]
-            active_msgs = uncovered[-12:] if uncovered else visible_msgs[-6:]
-        elif level == "L1":
-            active_msgs = visible_msgs[-6:]
-        elif level == "L2":
-            active_msgs = visible_msgs[-4:]
-        else:
-            active_msgs = visible_msgs[-16:]
+        # v5.7.3 P3 + v5.8.1 P0-4: Resilient Synthesis / Fact-Check Full-Round Pass-Through!
+        # Under L0 with generous spare budget (e.g. 115K on 1M Gemini 4, 96K on 500K Sol),
+        # never fall off a cliff and discard ALL of Stage 1 just because 1 verbose speaker pushes raw total
+        # 5% above `est_avail * syn_ratio`! Allow a graceful water-fill band up to `1.38 * est_avail`
+        # (after estimating observation-block masking), so only the single outlier is lightly trimmed while
+        # every other speaker & human ruling arrives verbatim inline without forcing 3x read_file calls!
+        has_manual_snap = any(str(sn.get("visibility_scope") or "") == "manual_compact" for sn in used_snaps)
+        st_low_syn = (step_type or "execution").strip().lower()
+        if (
+            used_snaps
+            and level == "L0"
+            and st_low_syn in ("synthesis", "fact_check")
+            and not is_blind_r1
+            and not has_manual_snap
+        ):
+            live_all = [
+                cm for cm in visible_msgs
+                if not (bool(cm.get("superseded_by_step_final")) or cm.get("kind") == "pre_consult_draft")
+            ]
+            est_fixed = sum(len(x) + 2 for x in head_blocks) + sum(len(x) + 2 for x in p0_tail_blocks)
+            est_avail = max(0, effective_budget - est_fixed)
+            est_all_chars = sum(len(str(cm.get("content") or "")) + 90 for cm in live_all)
+            syn_ratio = float(adapt_budgets.get("synthesis_verbatim_ratio") or 0.88)
+            if live_all and len(live_all) <= 18:
+                if est_all_chars <= int(est_avail * syn_ratio):
+                    used_snaps = []
+                    active_msgs = visible_msgs
+                    synthesis_full_verbatim = True
+                    synthesis_verbatim_mode = "full_zero_clip"
+                elif effective_budget >= 68_000 and est_all_chars <= int(est_avail * 1.45):
+                    # Check masked size estimate for graceful water-fill full-round pass-through
+                    est_masked_total = 0
+                    for cm_e in live_all:
+                        rc_e = str(cm_e.get("content") or "")
+                        if len(rc_e) > 2500 and cm_e.get("kind") not in ("user_goal", "user_choice", "user_interjection", "ruling"):
+                            m_txt, _ = mask_observation_blocks(
+                                rc_e,
+                                blob_store,
+                                min_code_lines=cfg.mask_min_code_lines,
+                                min_table_lines=cfg.mask_min_table_lines,
+                                min_block_chars=cfg.mask_min_block_chars,
+                            )
+                            est_masked_total += len(m_txt) + 90
+                        else:
+                            est_masked_total += len(rc_e) + 90
+                    if min(est_all_chars, est_masked_total) <= int(est_avail * 1.38):
+                        used_snaps = []
+                        active_msgs = visible_msgs
+                        synthesis_full_verbatim = True
+                        synthesis_verbatim_mode = "full_waterfill"
+        if not synthesis_full_verbatim:
+            if used_snaps and level == "L0":
+                # v5.8.1 P0-3: ALWAYS pin human directives (`user_choice`, `user_interjection`, `ruling`)
+                # even if their round was sealed into a snapshot so rulings are NEVER dropped or mid-word truncated!
+                pinned_human = [
+                    cm for cm in visible_msgs
+                    if str(cm.get("id") or "") in covered_cutoff_ids
+                    and cm.get("kind") in ("user_choice", "user_interjection", "ruling")
+                ]
+                uncovered = [cm for cm in visible_msgs if str(cm.get("id") or "") not in covered_cutoff_ids]
+                active_msgs = pinned_human[-4:] + (uncovered[-12:] if uncovered else visible_msgs[-6:])
+            elif level == "L1":
+                active_msgs = visible_msgs[-6:]
+            elif level == "L2":
+                active_msgs = visible_msgs[-4:]
+            else:
+                active_msgs = visible_msgs[-16:]
 
     # Build Zone B immutable snapshots text (append-only, never rewritten!)
     snap_blocks: List[str] = []
@@ -1226,7 +1542,7 @@ def compile_turn_prompt(
             if not (bool(cm.get("superseded_by_step_final")) or cm.get("kind") == "pre_consult_draft")
         ]
         live_rev_map = {orig_i: (len(live_indices) - 1 - pos) for pos, orig_i in enumerate(live_indices)}
-        prio_window = 10 if level == "L0" else 6
+        prio_window = (max(10, len(live_indices)) if synthesis_full_verbatim else 10) if level == "L0" else 6
 
         prepared: List[Dict[str, Any]] = []
         for idx_m, cm in enumerate(active_msgs):
@@ -1234,12 +1550,20 @@ def compile_turn_prompt(
             to_tag = f" @{cm['to_member_name']}" if cm.get("to_member_name") else ""
             raw_c = str(cm.get("content") or "")
             is_superseded = bool(cm.get("superseded_by_step_final")) or cm.get("kind") == "pre_consult_draft"
+            preserved_digest = str(cm.get("preserved_unmerged_digest") or "").strip() if is_superseded else ""
             is_user_or_ruling = cm.get("kind") in ("user_goal", "user_interjection", "user_choice", "ruling")
+            is_human_directive = cm.get("kind") in ("user_interjection", "user_choice", "ruling")
             is_protected_recent = (live_rev < prio_window) and (level == "L0")
             hdr_prefix = f"[{cm.get('round_label') or cm.get('kind')}] {cm.get('sender_name') or cm.get('sender_id')}{to_tag}：\n"
 
             if is_superseded:
-                proc_c = f"(协商前初稿，已由同步骤协商后定稿取代；完整存档见 {room_md_path})"
+                if preserved_digest:
+                    proc_c = (
+                        f"(协商前初稿中未被终稿重复覆盖的核心交叉核验要点已自动保留；完整存档见 {room_md_path})\n"
+                        f"{preserved_digest}"
+                    )
+                else:
+                    proc_c = f"(协商前初稿，已由同步骤协商后定稿取代；完整存档见 {room_md_path})"
             elif not is_user_or_ruling and (not is_protected_recent or level != "L0" or pressure_high):
                 proc_c, refs = mask_observation_blocks(
                     raw_c,
@@ -1259,8 +1583,13 @@ def compile_turn_prompt(
                 "raw": raw_c,
                 "proc": proc_c,
                 "is_superseded": is_superseded,
-                "is_priority": (not is_superseded) and (live_rev < prio_window or cm.get("kind") in ("user_interjection", "user_choice", "ruling")),
+                "has_preserved_digest": bool(preserved_digest),
+                "is_priority": (
+                    (not is_superseded and (live_rev < prio_window or is_human_directive))
+                    or (bool(preserved_digest) and level == "L0")
+                ),
                 "is_user_or_ruling": is_user_or_ruling,
+                "is_human_directive": is_human_directive,
             })
 
         # Allocate fair water-fill budgets to the priority cohort first (guarantees ZERO active Roundtable peers dropped
@@ -1268,7 +1597,7 @@ def compile_turn_prompt(
         prio_items = [p for p in prepared if p["is_priority"]]
         other_items = [p for p in prepared if not p["is_priority"]]
         max_per_msg = (
-            min(28_000, max(16_000, int(effective_budget * 0.40)))
+            int(adapt_budgets.get("max_per_msg_l0") or min(32_000, max(12_000, int(effective_budget * 0.40))))
             if level == "L0"
             else (4200 if level == "L1" else 1800)
         )
@@ -1285,7 +1614,8 @@ def compile_turn_prompt(
         for p, cap in zip(prio_items, prio_caps):
             body = p["proc"]
             full_entry_len = len(p["hdr"]) + len(body) + 6
-            if full_entry_len > cap:
+            # v5.8.1 P0-3: Never clip human directives (`user_choice`, `user_interjection`, `ruling`) under 2,400 chars!
+            if full_entry_len > cap and not (p.get("is_human_directive") and len(p["raw"]) <= 2400):
                 body_cap = max(320, cap - len(p["hdr"]) - 72)
                 off = blob_store.put_text(p["raw"], subdir="msgs", ext=".md")
                 body = _clip_preserve_anchors(body, body_cap, raw_text=p["raw"]) + f"\n[完整原文指针: {off['path']}]"
@@ -1341,7 +1671,11 @@ def compile_turn_prompt(
                 else (
                     f"【团队共享群聊记录 · 新增增量帧（完整纪要：{room_md_path}）】\n"
                     if can_delta
-                    else f"【团队共享群聊记录（完整纪要文件：{room_md_path}）】\n"
+                    else (
+                        f"【团队共享群聊记录 · 已完整直通全部轮次原文，无需再 read_file 翻读纪要文件（归档：{room_md_path}）】\n"
+                        if synthesis_full_verbatim
+                        else f"【团队共享群聊记录（完整纪要文件：{room_md_path}）】\n"
+                    )
                 )
             )
             msg_blocks.append(hdr + "\n---\n".join(rendered_chron))
@@ -1392,6 +1726,8 @@ def compile_turn_prompt(
         "delivered_msg_ids": delivered_msg_ids,
         "masked_blocks": masked_blocks,
         "used_snapshots": len(kept_snap_blocks),
+        "synthesis_full_verbatim": synthesis_full_verbatim,
+        "synthesis_verbatim_mode": synthesis_verbatim_mode,
         "omitted_refs": omitted_refs,
         "window_tokens": window_tokens,
         "window_source": window_source,

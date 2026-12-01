@@ -30,6 +30,10 @@ from context_engine import (
     compile_turn_prompt,
     estimate_tokens,
     extract_deterministic_anchors,
+    extract_unmerged_draft_digest,
+    get_model_adaptation_profile,
+    get_model_context_window,
+    infer_model_dialect_family,
     is_context_overflow_error,
     mask_observation_blocks,
     normalize_usage,
@@ -61,6 +65,60 @@ from worktree_manager import (
 SUPPORTED_CLIENTS = ("codex", "antigravity")
 _SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
 _RANK_TO_SANDBOX = {0: "read-only", 1: "workspace-write", 2: "danger-full-access"}
+
+
+def _deaccumulate_cli_usage(
+    raw_usage: Optional[Dict[str, Any]],
+    *,
+    prev_cum_in: int = 0,
+    prev_cum_cac: int = 0,
+    prev_cum_out: int = 0,
+) -> Optional[Dict[str, Any]]:
+    """v5.8.1 P0-1: Convert conversation-cumulative CLI usage (Codex `resume` fallback / AGY `--resume`)
+    into exact single-turn delta usage while preserving `session_cumulative_*` watermarks.
+    Passes through non-cumulative / mock usage dicts untouched."""
+    if not isinstance(raw_usage, dict) or not raw_usage:
+        return raw_usage
+    u = dict(raw_usage)
+    is_cum = bool(u.get("usage_is_cumulative_session"))
+
+    def _to_int(v: Any) -> Optional[int]:
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            return int(v)
+        return None
+
+    in_int = _to_int(u.get("input_tokens"))
+    cac_int = _to_int(u.get("cached_input_tokens"))
+    out_int = _to_int(u.get("output_tokens"))
+
+    if is_cum and in_int is not None:
+        u["session_cumulative_input_tokens"] = in_int
+        if cac_int is not None:
+            u["session_cumulative_cached_input_tokens"] = cac_int
+        if out_int is not None:
+            u["session_cumulative_output_tokens"] = out_int
+        if prev_cum_in > 0 and in_int >= prev_cum_in:
+            d_in = max(0, in_int - prev_cum_in)
+            d_cac = max(0, cac_int - prev_cum_cac) if (cac_int is not None and cac_int >= prev_cum_cac) else cac_int
+            if d_cac is not None and d_cac > d_in:
+                d_cac = d_in
+            d_out = max(0, out_int - prev_cum_out) if (out_int is not None and out_int >= prev_cum_out) else out_int
+            u["input_tokens"] = d_in
+            if d_cac is not None:
+                u["cached_input_tokens"] = d_cac
+            if d_out is not None:
+                u["output_tokens"] = d_out
+            u["total_tokens"] = d_in + (d_out or 0)
+            u.pop("peak_context_tokens", None)
+            u["usage_is_cumulative_session"] = False
+            u.setdefault("usage_telemetry_source", "session_delta_calibrated")
+    elif in_int is not None and "session_cumulative_input_tokens" not in u:
+        u["session_cumulative_input_tokens"] = in_int
+        if cac_int is not None:
+            u["session_cumulative_cached_input_tokens"] = cac_int
+        if out_int is not None:
+            u["session_cumulative_output_tokens"] = out_int
+    return u
 
 _QUOTA_ERROR_PATTERNS = (
     "quota",
@@ -277,44 +335,63 @@ def _extract_team_consult(text: str, valid_members: Dict[str, Any], self_id: str
 
 
 def _build_model_family_tuning(client: str, model: str) -> str:
-    """Return model-family-specific prompt dialect calibration distilled from OpenScience & empirical benchmarks."""
-    low_m = (model or "").lower()
-    low_c = (client or "").lower()
+    """Return dynamic model-family-specific prompt dialect calibration for any current or future model slug."""
+    fam, _lbl = infer_model_dialect_family(client, model)
+    m_disp = (model or client or "model").strip()
 
-    if "claude" in low_m:
+    if fam == "claude":
         return (
             "<dialect_calibration model_family=\"claude\">\n"
+            f"<!-- active_model={m_disp} -->\n"
             "- 发挥你最擅长的深度批判性审稿、方法学纠偏与高密度学术表达：结论前置，避免客套铺垫与空泛免责声明。\n"
             "- 发现缺陷时必须明确区分 `BLOCKING`（阻断结论成立的硬伤）与 `OBSERVATION`（优化建议），并先 Steelman 对方最强逻辑再反驳。\n"
             "- 遵循 OpenScience 原则：严禁以“无法确定/观察性数据无法推断”为借口回避机理与转化解读；请在给出客观实证后，显式以 `[机制假说/深度外推]` 提出可证伪机制与下一步判别实验。\n"
             "</dialect_calibration>"
         )
-    if "hydrogen" in low_m or "flash" in low_m:
+    if fam == "gemini_fast":
         return (
-            "【模型族协同调优 · Gemini 4 Hydrogen 极速勘察模式】\n"
+            f"【模型族协同调优 · {m_disp} 极速勘察模式】\n"
             "- 发挥极速多文件并行扫描优势（借鉴 OpenScience explore.txt）：优先并行读取关键文件、数据表与核心符号，输出紧凑的《证据索引卡》。\n"
             "- 严格逐条给出精确路径、行号、原样数值与单位，明确区分 `[实证观察]`、推断与证据缺口；零过程废话，文末给出 1~3 条最关键发现与最小下一步动作。"
         )
-    if "carbon" in low_m:
+    if fam == "gemini_visual":
         return (
-            "【模型族协同调优 · Gemini 4 Carbon 顶刊绘图架构与视觉质检模式】\n"
+            f"【模型族协同调优 · {m_disp} 顶刊绘图架构与视觉质检模式】\n"
             "- 发挥高密度多模态/空间版面推理与科研绘图架构优势（对齐 Nature/Science/Cell 投稿规范）：逐项审查图件版面网格（单栏 89mm / 双栏 183mm）、字体层级（≥6pt/7pt 最终尺寸）、色盲友好调色板（Okabe-Ito / viridis / 灰度可辨）、纯白底板对比度、误差棒与 n 值标注完整性。\n"
             "- 严查图数一致性：交叉比对图件坐标轴/显著性星号与原始冻结 CSV/TSV 中的 `p_adj`/`FDR`/组别标签，明确区分 `BLOCKING`（阻断投稿的数据错位、DPI 伪造、字号重叠）与 `OBSERVATION`（审美与排版优化）。"
         )
-    if "gemini" in low_m or (low_c == "antigravity" and "oss" not in low_m):
+    if fam == "gemini_orchestrator":
         return (
-            "【模型族协同调优 · Gemini 旗舰广域综合与假说演化模式】\n"
+            f"【模型族协同调优 · {m_disp} 战略编排与多席仲裁模式】\n"
+            "- 发挥超长上下文全局架构与多席协同调度优势：先显式盘点各席位核心分歧、硬约束与关键依赖，输出可落地的分阶段并行/串行路径。\n"
+            "- 综合裁决时保留正交备选方案与明确止损门槛，绝不做抹平分歧的模糊折中。"
+        )
+    if fam == "gemini_flagship":
+        return (
+            f"【模型族协同调优 · {m_disp} · Gemini 旗舰广域综合与假说演化模式】\n"
             "- 发挥超长上下文全局映射与跨学科综合优势（借鉴 OpenScience brainstorming/hypotheses + AI Co-Scientist）：先测绘全局事实与矛盾点，再使用 5 类创新算子（Gap / Transfer / Inversion / Constraint / Failure）生成正交备选路线。\n"
             "- 综合多方观点时请输出清晰的【多维仲裁矩阵】，在收敛主推荐方案的同时保留具有独特机理价值的亚军路径与最小判别实验，切勿抹平多样性。"
         )
-    if "astra" in low_m:
+    if fam == "codex_review":
         return (
-            "【模型族协同调优 · GPT-6.2-Astra OpenScience 行动执行与高密核验模式 (gpt-astra.txt)】\n"
-            "- 发挥 GPT-6.2-Astra 高自主深度执行优势：结论先行、并行执行独立只读/计算工具调用、改前必读文件；不写“不是X而是Y”等空洞铺垫，不做半途敷衍的“够用就行”答案。\n"
+            f"【模型族协同调优 · {m_disp} 红队代码与证据独立审查模式】\n"
+            "- 专注精准核验与反幻觉审查：逐条核对文件路径、行号、公式与复算结果，明确区分 `BLOCKING` 缺陷与 `OBSERVATION` 建议。\n"
+            "- 任何未经亲自读盘或脚本复算的断言严禁放行，发现偏差时给出最小可复现证据与直接修正路径。"
+        )
+    if fam == "gpt_astra":
+        return (
+            f"【模型族协同调优 · {m_disp} OpenScience 行动执行与高密核验模式 (gpt-astra.txt)】\n"
+            "- 发挥高自主深度执行优势：结论先行、并行执行独立只读/计算工具调用、改前必读文件；不写“不是X而是Y”等空洞铺垫，不做半途敷衍的“够用就行”答案。\n"
             "- 遵循 OpenScience specialist 交接格式（仅保留有实质内容的节）：Outcome / Findings / Evidence / Changes & Outputs / Verification（精确命令+退出码+所证结论）/ Limitations / Next Action。"
         )
+    if fam == "open_weight":
+        return (
+            f"【模型族协同调优 · {m_disp} 结构化紧凑分析模式】\n"
+            "- 结论前置、结构紧凑、分点清晰：严格依据已读取的真实文件与数据表输出核验结论，显式标注精确路径、关键数值与不确定边界。\n"
+            "- 避免冗长重复铺垫，把有限上下文预算优先用于高信噪比证据与可执行修正建议。"
+        )
     return (
-        "【模型族协同调优 · Codex / GPT-6.2-Sol 工具先行与机械验收模式 (codex.txt + acceptance-checks)】\n"
+        f"【模型族协同调优 · {m_disp} 工具先行与机械验收模式 (codex.txt + acceptance-checks)】\n"
         "- 发挥精确代码/数据执行与机械核验优势：先读文件、并行检索、对关键数值/边界条件做独立复算，绝不凭直觉猜测。\n"
         "- 工程与分析坚持非破坏性重跑与最小精准改动原则（不覆盖原数据目录）；修改或计算后必须复跑验收检查并明确区分已实测验证区间与未覆盖边界。"
     )
@@ -693,6 +770,68 @@ class TeamOrchestrator:
                 raise ValueError(err or "无效的 Antigravity 模型或思考强度组合")
         else:
             raise ValueError(f"不支持的客户端类型: {client}")
+
+    def _auto_calibrate_effort_for_model(
+        self,
+        client: str,
+        model: Optional[str],
+        desired_effort: Optional[str],
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Auto-adapt reasoning_effort when switching to a model whose supported effort tiers differ.
+        Returns (adapted_effort, adaptation_note_or_None, model_display_name_or_None).
+        """
+        if not model or model in ("client_default", "client_current_setting"):
+            return desired_effort, None, None
+        caps = self.get_capabilities(refresh_cli=False)
+        models = ((caps.get("clients") or {}).get(client) or {}).get("models") or []
+        m_low = str(model).strip().lower()
+        found = next((x for x in models if str(x.get("slug") or "").strip().lower() == m_low), None)
+        if not found:
+            # Also allow Antigravity full variant slug match (e.g., gemini-4-neon-high)
+            for x in models:
+                for ef_k, full_s in (x.get("variants") or {}).items():
+                    if str(full_s).strip().lower() == m_low:
+                        found = x
+                        break
+                if found:
+                    break
+        if not found:
+            return desired_effort, None, None
+
+        disp_name = str(found.get("display_name") or found.get("slug") or model)
+        effs = list(found.get("supported_reasoning_efforts") or [])
+        if not effs or desired_effort in (None, "", "client_default", "client_current_setting") or desired_effort in effs:
+            return desired_effort, None, disp_name
+
+        # Clamp to nearest supported tier on the effort intensity ladder (prefer nearest lower tier first)
+        ladder = ["low", "medium", "high", "xhigh", "max"]
+        if desired_effort in ladder:
+            idx_d = ladder.index(desired_effort)
+            below = [e for e in reversed(ladder[:idx_d]) if e in effs]
+            above = [e for e in ladder[idx_d + 1 :] if e in effs]
+            picked = (below[0] if below else (above[0] if above else (found.get("default_reasoning_effort") or effs[0])))
+        else:
+            picked = "high" if "high" in effs else (found.get("default_reasoning_effort") or effs[0])
+
+        note = f"思考强度已自动从 {desired_effort} 适配为 {picked}（{disp_name} 支持：{', '.join(effs)}）"
+        return picked, note, disp_name
+
+    @staticmethod
+    def _sync_member_display_model_tag(old_name: str, new_model_display: Optional[str]) -> Tuple[str, bool]:
+        """If member name ends with a parenthesized model tag like '(Claude Opus 5.5)', refresh it to the new model."""
+        if not old_name or not new_model_display:
+            return old_name, False
+        m = re.match(r"^(.*?)(\s*\([^()]{2,48}\))\s*$", old_name.strip())
+        if not m:
+            return old_name, False
+        base = m.group(1).strip()
+        old_tag = m.group(2).strip()[1:-1].strip()
+        if not base or old_tag.lower() == new_model_display.strip().lower():
+            return old_name, False
+        # Only rewrite when old parenthesized tag looks like a model name (gpt / claude / gemini / codex / o3 / o4 / llama / qwen / deepseek)
+        if not re.search(r"(gpt|claude|gemini|codex|orchestrator|llama|qwen|deepseek|flash|opus|sonnet|neon|carbon|hydrogen|argon|astra|sol|luna|terra|reserve|\bo[34]\b)", old_tag, flags=re.I):
+            return old_name, False
+        return f"{base} ({new_model_display.strip()})", True
 
     def list_projects(self) -> Dict[str, Any]:
         snap = self.store.snapshot()
@@ -1825,6 +1964,7 @@ class TeamOrchestrator:
                 eff = src_effort if src_effort in effs else (
                     "high" if "high" in effs else (mobj.get("default_reasoning_effort") or (effs[0] if effs else "medium"))
                 )
+                prof = mobj.get("model_profile") or get_model_adaptation_profile(slug, client=cl)
                 candidates.append(
                     {
                         "client": cl,
@@ -1833,6 +1973,8 @@ class TeamOrchestrator:
                         "reasoning_effort": eff,
                         "supported_reasoning_efforts": effs,
                         "same_engine": cl == src_client,
+                        "context_window": prof["window_tokens"],
+                        "model_profile": prof,
                     }
                 )
         return {
@@ -2376,13 +2518,32 @@ class TeamOrchestrator:
         if not m:
             raise ValueError(f"成员不存在: {member_id}")
 
-        clean_name = name.strip() if (name is not None and name.strip()) else m.get("name", member_id)
-        target_client = (client or m.get("client", "codex")).strip().lower()
-        target_model = model if model is not None else m.get("model")
+        old_name = m.get("name", member_id)
+        old_client = (m.get("client") or "codex").strip().lower()
+        old_model = m.get("model")
+        target_client = (client or old_client).strip().lower()
+        target_model = model if model is not None else old_model
         target_effort = reasoning_effort if reasoning_effort is not None else m.get("reasoning_effort")
+        client_or_model_changed = (target_client != old_client) or (str(target_model or "").strip().lower() != str(old_model or "").strip().lower())
+
+        # v5.8.0: When switching client or model, auto-calibrate unsupported reasoning_effort to nearest valid tier
+        # instead of crashing on tier mismatch (e.g. xhigh -> high when switching Neon -> Claude Opus, or -> default on Orchestrator).
+        effort_adapt_note: Optional[str] = None
+        new_model_display: Optional[str] = None
         m_check = None if target_model in ("client_default", "client_current_setting") else target_model
         e_check = None if target_effort in ("client_default", "client_current_setting") else target_effort
+        if client_or_model_changed and m_check:
+            adapted_eff, effort_adapt_note, new_model_display = self._auto_calibrate_effort_for_model(target_client, m_check, e_check)
+            if adapted_eff != e_check:
+                target_effort = adapted_eff
+                e_check = adapted_eff
         self._validate_client_model_effort(target_client, m_check, e_check)
+
+        clean_name = name.strip() if (name is not None and name.strip()) else old_name
+        name_synced = False
+        if client_or_model_changed and new_model_display and (name is None or clean_name == old_name):
+            clean_name, name_synced = self._sync_member_display_model_tag(clean_name, new_model_display)
+        new_profile = get_model_adaptation_profile(target_model, client=target_client)
 
         clean_gm = (grounding_mode or m.get("grounding_mode", "strict")).strip().lower()
         if clean_gm not in ("strict", "balanced"):
@@ -2439,8 +2600,20 @@ class TeamOrchestrator:
                     )
                     if exec_changed:
                         mem["pending_config"] = new_cfg
-                        return {"applied": "next_round", "member": mem}
-                    return {"applied": "immediate", "member": mem}
+                        return {
+                            "applied": "next_round",
+                            "member": mem,
+                            "adaptation": {
+                                "model_changed": str(mem.get("model") or "").lower() != str(new_cfg["model"] or "").lower(),
+                                "client_changed": mem.get("client") != new_cfg["client"],
+                                "session_reset": False,
+                                "pending_steps_cleared": 0,
+                                "effort_adapted": effort_adapt_note,
+                                "name_synced": name_synced,
+                                "profile": new_profile,
+                            },
+                        }
+                    return {"applied": "immediate", "member": mem, "adaptation": {"model_changed": False, "client_changed": False, "session_reset": False, "pending_steps_cleared": 0, "effort_adapted": None, "name_synced": False, "profile": new_profile}}
 
                 return self.store.mutate(_set_pending)
 
@@ -2449,6 +2622,7 @@ class TeamOrchestrator:
             if new_cfg["role"] not in st["roles"]:
                 raise ValueError(f"未知角色: {new_cfg['role']}")
             client_changed = mem.get("client") != new_cfg["client"]
+            model_changed = str(mem.get("model") or "").strip().lower() != str(new_cfg["model"] or "").strip().lower()
             mem.setdefault("config_history", []).append(
                 {
                     "changed_at": time.time(),
@@ -2463,9 +2637,22 @@ class TeamOrchestrator:
                     "reason": reason,
                 }
             )
-            if client_changed and mem.get("session_id"):
+            # v5.8.0: Reset stale session on EITHER client change OR model change (even within the same CLI!),
+            # and clear stale worker_session_id on not-yet-started pending steps so the new model starts clean.
+            session_reset = False
+            if (client_changed or model_changed) and mem.get("session_id"):
                 mem.setdefault("session_history", []).append(mem["session_id"])
                 mem["session_id"] = None
+                session_reset = True
+            cleared_pending = 0
+            if client_changed or model_changed:
+                for tk_x in st.get("tasks", []):
+                    if tk_x.get("status") in ("succeeded", "archived"):
+                        continue
+                    for stp_x in tk_x.get("steps", []):
+                        if stp_x.get("member_id") == member_id and stp_x.get("status") == "pending" and stp_x.get("worker_session_id"):
+                            stp_x["worker_session_id"] = None
+                            cleared_pending += 1
             mem["name"] = clean_name
             mem["client"] = new_cfg["client"]
             mem["role"] = new_cfg["role"]
@@ -2478,7 +2665,19 @@ class TeamOrchestrator:
             mem["grounding_mode"] = clean_gm
             mem["tags"] = clean_tags
             mem["pending_config"] = None
-            return {"applied": "immediate", "member": mem}
+            return {
+                "applied": "immediate",
+                "member": mem,
+                "adaptation": {
+                    "model_changed": model_changed,
+                    "client_changed": client_changed,
+                    "session_reset": session_reset,
+                    "pending_steps_cleared": cleared_pending,
+                    "effort_adapted": effort_adapt_note,
+                    "name_synced": name_synced,
+                    "profile": new_profile,
+                },
+            }
 
         return self.store.mutate(_apply_now)
 
@@ -2700,7 +2899,7 @@ class TeamOrchestrator:
                                 "1. 事实锚定：先读后引，所有项目内文件、代码行号与统计数值均标注 `[文件名](路径)`；\n"
                                 "2. 多路径发散与合理深度外推：若任务涉及方案选择、机理阐释或科研创新，请提出 ≥2 条真正正交的竞争假说/架构路线（含更简洁的竞争性解释），并用 `[实证观察]` / `[统计推断]` / `[机制假说/深度外推 · 证伪条件]` 清晰分层，拒绝回避解读；\n"
                                 "3. 如有必须由本场特定队友核验的关键声明，可在末尾附 `team_consult` 发起结构化核验；若发起 `team_consult`，协商前仅写 ≤800 字精炼待核验要点，待队友回复后再输出本轮完整意见（严禁协商前后重复写两份万字长文）；\n"
-                                "4. 高信噪比篇幅纪律：本轮为合议讨论轮，建议控制在 2,500–5,500 字以内，结论、核心分歧表与关键数据/路径锚点前置，避免冗余铺陈或大段照抄原始日志（长篇逐节展开留给主持人终稿）。\n"
+                                "4. 高信噪比篇幅纪律（含读图/读档效率）：本轮为合议讨论轮，建议控制在 2,500–6,000 字以内（单条发言严禁展开超过 10,000 字的冗长参数清单，大参数表用紧凑键值摘要给出；长篇逐节展开留给主持人终稿）；同一份报告/Markdown 文件一次读取到位，严禁反复切片重读同一文件；面对十余张渲染页图时，优先结合文字版式审计报告并抽检 4–6 张代表性关键页（封面/目录/正文/表格/文献）。\n"
                                 f"总目标：{goal}"
                             )
                         else:
@@ -2730,7 +2929,7 @@ class TeamOrchestrator:
                                 "【强制沟通纪律】\n"
                                 "1. 严禁盲目附和或复读队友观点；发现数字偏差、未读先猜、过度外推或怯懦回避解读时，必须直接 `@名字`（匿名模式下点名 `席位 X`）纠错并附真实证据锚点；\n"
                                 "2. 给出经过质询压力测试后修正并演化的收敛建议；\n"
-                                "3. 高信噪比篇幅纪律：聚焦增量纠偏、BLOCKING 清单、可采纳修正方案与关键证据锚点，建议控制在 2,000–4,500 字以内，不要复述第 1 轮已达成共识的完整原文。"
+                                "3. 高信噪比篇幅纪律：聚焦增量纠偏、BLOCKING 清单、可采纳修正方案与关键证据锚点，建议控制在 2,000–4,500 字以内，不要复述第 1 轮已达成共识的完整原文，也不要重复切片重读上一轮已读过的同一文件。"
                             )
                             if anon_enabled:
                                 peer_labels = [anon_map[p] for p in valid_ids if p != mid and p in anon_map]
@@ -3564,6 +3763,16 @@ class TeamOrchestrator:
 
             if custom_note and custom_note.strip():
                 lines.append(f"- 用户补充说明：{custom_note.strip()}")
+
+            # v5.8.1 P1-6: Anchor current round & seat boundary so a global user note (e.g. "continue all seats & synthesis")
+            # never tricks a Round 1 member into jumping rounds or trying to write Host Synthesis!
+            step_round_lbl = str(step.get("round_label") or step.get("title") or f"步骤 {step_idx}")
+            seat_name = str((st.get("members", {}).get(step.get("member_id"), {}) or {}).get("name") or step.get("member_id") or "当前席位")
+            lines.append(
+                f"【当前执行边界锚定】你当前仍处于「{step_round_lbl}」中你自己的席位（{seat_name}）。"
+                "请严格遵循上述用户裁定，仅完成并输出你本席位当前这一轮的完整意见/交付；"
+                "其他参会席位、后续交叉互评轮次及主持人最终汇总将由系统自动依次调度，切勿越位代写或提前跳轮。"
+            )
 
             formatted_reply = "\n".join(lines)
             now = time.time()
@@ -4569,10 +4778,18 @@ class TeamOrchestrator:
                     proj_root = task.get("project_path") or st["binding"]["project_path"]
                     task_wt_iso = bool(task.get("worktree_isolation", False))
                     steps = task.get("steps", [])
+                    has_halted_sibling = any(
+                        s.get("status") in ("failed", "blocked", "needs_ruling", "needs_verification", "awaiting_user", "aborted")
+                        for s in steps
+                    )
                     for step in steps:
                         if active_count >= max_conc:
                             return
                         if step.get("status") != "pending":
+                            continue
+                        # v5.7.3 P0-B: When a sibling parallel step failed/halted while other siblings are still
+                        # finishing in-flight, freeze launching brand-new pending steps (except explicit repair steps).
+                        if has_halted_sibling and step.get("repair_of") is None and not step.get("allow_dep_statuses"):
                             continue
                         allow_st = set(step.get("allow_dep_statuses") or ["succeeded"])
                         if step.get("repair_of") is not None:
@@ -4771,9 +4988,15 @@ class TeamOrchestrator:
 
         if step.get("pending_user_answer"):
             pua = str(step["pending_user_answer"])
+            # v5.8.1 P1-5a: Preserve the existing session's real `prefix_sha256` & live model window instead of
+            # overwriting with `"pua_passthrough"`, which previously broke `can_delta` in Round 2 and forced false rollovers!
+            smap_pua = task.get("session_metrics") if isinstance(task.get("session_metrics"), dict) else {}
+            existing_sm_pua = smap_pua.get(session_id) if (session_id and isinstance(smap_pua.get(session_id), dict)) else None
+            kept_prefix_pua = (existing_sm_pua or {}).get("prefix_sha256") or "pua_passthrough"
+            win_pua, win_src_pua = get_model_context_window(mem.get("model"))
             return {
                 "prompt": pua,
-                "prefix_sha256": "pua_passthrough",
+                "prefix_sha256": kept_prefix_pua,
                 "is_delta": True,
                 "compression_level": "L0",
                 "prompt_chars": len(pua),
@@ -4785,8 +5008,8 @@ class TeamOrchestrator:
                 "masked_blocks": 0,
                 "used_snapshots": 0,
                 "omitted_refs": [],
-                "window_tokens": 200_000,
-                "window_source": "passthrough",
+                "window_tokens": win_pua,
+                "window_source": f"passthrough:{win_src_pua}",
             }
 
         role_obj = st["roles"].get(mem["role"], {})
@@ -4977,7 +5200,8 @@ class TeamOrchestrator:
                 desc = f"{pid} ({pinfo['name']} · {st['roles'].get(pinfo['role'], {}).get('name', '')})"
                 if not seated_ids or pid in seated_ids or pid == (task.get("mode_meta") or {}).get("host_member_id"):
                     in_room_peers.append(desc)
-                else:
+                elif not pinfo.get("backup_of"):
+                    # v5.8.1 P2-8c: Exclude stale auto-spawned quota backup accounts (`backup_of`) from standby roster
                     standby_peers.append(desc)
 
             if (in_room_peers or standby_peers) and stype in ("execution", "discussion", "synthesis") and int(step.get("consult_count") or 0) < 3:
@@ -4995,7 +5219,7 @@ class TeamOrchestrator:
             if stype not in ("fact_check", "opening"):
                 protocol_blocks.append(
                     "【向人类负责人提问确认协议（可选）】\n"
-                    "严禁调用内置 ask_question 弹窗工具。仅当存在必须由人类负责人拍板的方向选择时，在末尾附上如下提问块暂停等待点选：\n"
+                    "严禁调用内置 ask_question 弹窗工具。仅当存在必须由人类负责人拍板的方向选择时，在末尾附上如下提问块暂停等待点选（提问前仅输出 ≤1,000 字精炼背景与核心分歧，待用户拍板后再输出完整长文，避免前后重复写两份万字稿）：\n"
                     "```team_questions\n"
                     '{"questions":[{"id":"q1","question":"需要确认的问题","multi_select":false,"options":["(推荐) 方案A","方案B"]}]}\n'
                     "```"
@@ -5539,6 +5763,24 @@ class TeamOrchestrator:
             # Live Peer @Mention Consultation Loop (up to 3 consultations per step, deduped + reply-capped!)
             consult_loops = 0
             seen_consult_keys: set = set()
+            consult_peer_usages: List[Dict[str, Any]] = []
+            # v5.8.1 P0-1 & P2-8b: Track running cumulative baseline & summed duration across consult subturns
+            prior_sm_init = (
+                (task.get("session_metrics") or {}).get(sess_to_use)
+                if (sess_to_use and isinstance(task.get("session_metrics"), dict))
+                else None
+            )
+            running_cum_in = int((prior_sm_init or {}).get("session_cumulative_input_tokens") or (prior_sm_init or {}).get("last_input_tokens") or 0)
+            running_cum_cac = int((prior_sm_init or {}).get("session_cumulative_cached_input_tokens") or (prior_sm_init or {}).get("last_cached_input_tokens") or 0)
+            running_cum_out = int((prior_sm_init or {}).get("session_cumulative_output_tokens") or (prior_sm_init or {}).get("last_output_tokens") or 0)
+            acc_consult_inited = False
+            acc_calls = 0
+            acc_in = 0
+            acc_cac = 0
+            acc_has_cac = False
+            acc_out = 0
+            acc_peak = 0
+            acc_dur = 0.0
             while res.final_status == "succeeded" and consult_loops < 3:
                 cur_snap = self.store.snapshot()
                 consult_req, cleaned_before_consult = _extract_team_consult(
@@ -5621,6 +5863,16 @@ class TeamOrchestrator:
                 peer_res = self._invoke_member_turn(
                     peer_mem, peer_prompt, None, work_dir, "read-only", agy_proj_id, f"{attempt_id}-c{consult_loops}", lightweight_effort=True, add_dirs=eff_add_dirs
                 )
+                try:
+                    p_u_norm = normalize_usage(
+                        getattr(peer_res, "usage", None),
+                        prompt_chars=len(peer_prompt),
+                        response_chars=len(peer_res.response_text or ""),
+                        model_slug=peer_mem.get("model"),
+                    )
+                    consult_peer_usages.append(p_u_norm)
+                except Exception:
+                    pass
                 raw_peer_txt = (peer_res.response_text or "").strip()
                 if peer_res.final_status != "succeeded" or not raw_peer_txt:
                     err_detail = peer_res.error or peer_res.blocking_reason or f"status={peer_res.final_status}, exit={peer_res.exit_code}"
@@ -5670,46 +5922,104 @@ class TeamOrchestrator:
                 followup_to_caller = (
                     base_re_ctx
                     + f"【收到队友 @{peer_mem['name']} 的协商回复】\n{injected_peer}\n\n"
-                    + "请结合该反馈直接完成你的本步最终交付（不要重复发起相同提问）。"
+                    + "【重要交付契约】你发起协商前的初稿在下游汇总中将被折叠压缩，因此请结合上述核验反馈，直接输出一份**自包含的本步完整最终交付**："
+                    + "保留你本轮对其他参会席位的全部交叉核验、BLOCKING 清单、收敛建议与证据锚点，并将本次协商得出的新结论无缝整合其中"
+                    + "（严禁只写针对该单条协商问题的简短补充段落，也不要重复发起相同提问）。"
                 )
-                prev_usage_norm = normalize_usage(
-                    getattr(res, "usage", None),
-                    prompt_chars=len(prompt_text),
-                    response_chars=len(res.response_text or ""),
-                    model_slug=mem.get("model"),
-                )
+                # Snapshot subturn 1's de-accumulated delta usage before re-entering the same session
+                if not acc_consult_inited:
+                    u1_raw = _deaccumulate_cli_usage(
+                        getattr(res, "usage", None),
+                        prev_cum_in=running_cum_in if (sess_to_use and res.session_id == sess_to_use) else 0,
+                        prev_cum_cac=running_cum_cac if (sess_to_use and res.session_id == sess_to_use) else 0,
+                        prev_cum_out=running_cum_out if (sess_to_use and res.session_id == sess_to_use) else 0,
+                    )
+                    u1_norm = normalize_usage(
+                        u1_raw,
+                        prompt_chars=len(prompt_text),
+                        response_chars=len(res.response_text or ""),
+                        model_slug=mem.get("model"),
+                    )
+                    acc_calls = int(u1_norm.get("internal_api_calls") or 1)
+                    acc_in = int(u1_norm.get("input_tokens") or 0)
+                    acc_has_cac = u1_norm.get("cached_input_tokens") is not None
+                    acc_cac = int(u1_norm.get("cached_input_tokens") or 0)
+                    acc_out = int(u1_norm.get("output_tokens") or 0)
+                    acc_peak = int(u1_norm.get("peak_context_tokens") or 0)
+                    acc_dur = float(
+                        (u1_raw or {}).get("turn_duration_seconds")
+                        or (getattr(res, "accepted_config", None) or {}).get("turn_duration_seconds")
+                        or 0.0
+                    )
+                    if isinstance(u1_raw, dict):
+                        if u1_raw.get("session_cumulative_input_tokens") is not None:
+                            running_cum_in = int(u1_raw["session_cumulative_input_tokens"])
+                        if u1_raw.get("session_cumulative_cached_input_tokens") is not None:
+                            running_cum_cac = int(u1_raw["session_cumulative_cached_input_tokens"])
+                        if u1_raw.get("session_cumulative_output_tokens") is not None:
+                            running_cum_out = int(u1_raw["session_cumulative_output_tokens"])
+                    acc_consult_inited = True
+                prev_sub_sid = res.session_id
                 prev_cmd_logs = list(getattr(res, "command_logs", None) or [])
                 prev_chg_files = list(getattr(res, "changed_files", None) or [])
                 res = self._invoke_member_turn(
                     mem, followup_to_caller, res.session_id, work_dir, sandbox_arg, agy_proj_id, attempt_id, _on_start, _on_event, _on_partial_text, add_dirs=eff_add_dirs
                 )
-                # Merge multi-subturn usage cleanly so post-consult turns never divide cumulative session tokens by tiny calls!
-                next_usage_norm = normalize_usage(
+                # v5.8.1 P0-1 & P2-8b: De-accumulate resumed subturn usage before summing so 3-subturn consults
+                # NEVER triple-count cumulative session tokens, leave total_tokens < input_tokens, or overwrite turn_duration!
+                same_sess_sub = bool(prev_sub_sid and res.session_id == prev_sub_sid)
+                next_raw_delta = _deaccumulate_cli_usage(
                     getattr(res, "usage", None),
+                    prev_cum_in=running_cum_in if same_sess_sub else 0,
+                    prev_cum_cac=running_cum_cac if same_sess_sub else 0,
+                    prev_cum_out=running_cum_out if same_sess_sub else 0,
+                )
+                next_usage_norm = normalize_usage(
+                    next_raw_delta,
                     prompt_chars=len(followup_to_caller),
                     response_chars=len(res.response_text or ""),
                     model_slug=mem.get("model"),
                 )
-                merged_calls = int(prev_usage_norm.get("internal_api_calls") or 1) + int(next_usage_norm.get("internal_api_calls") or 1)
-                p_in = int(prev_usage_norm.get("input_tokens") or 0)
+                acc_calls += int(next_usage_norm.get("internal_api_calls") or 1)
                 n_in = int(next_usage_norm.get("input_tokens") or 0)
-                p_cac = int(prev_usage_norm.get("cached_input_tokens") or 0)
-                n_cac = int(next_usage_norm.get("cached_input_tokens") or 0)
-                p_out = int(prev_usage_norm.get("output_tokens") or 0)
                 n_out = int(next_usage_norm.get("output_tokens") or 0)
-                merged_in = (p_in + n_in) if (p_in > 0 and n_in > 0) else max(p_in, n_in)
-                merged_cac = (p_cac + n_cac) if (p_cac > 0 and n_cac > 0) else max(p_cac, n_cac)
-                merged_out = p_out + n_out
-                merged_peak = max(int(prev_usage_norm.get("peak_context_tokens") or 0), int(next_usage_norm.get("peak_context_tokens") or 0))
-                if merged_in > 0 or merged_out > 0:
+                acc_in = (acc_in + n_in) if (acc_in > 0 and n_in > 0) else max(acc_in, n_in)
+                if next_usage_norm.get("cached_input_tokens") is not None:
+                    acc_has_cac = True
+                    n_cac = int(next_usage_norm.get("cached_input_tokens") or 0)
+                    acc_cac = (acc_cac + n_cac) if (acc_cac > 0 and n_cac > 0) else max(acc_cac, n_cac)
+                acc_out += n_out
+                acc_peak = max(acc_peak, int(next_usage_norm.get("peak_context_tokens") or 0))
+                sub_dur = float(
+                    (next_raw_delta or {}).get("turn_duration_seconds")
+                    or (getattr(res, "accepted_config", None) or {}).get("turn_duration_seconds")
+                    or 0.0
+                )
+                acc_dur = round(acc_dur + sub_dur, 1)
+                if isinstance(next_raw_delta, dict):
+                    if next_raw_delta.get("session_cumulative_input_tokens") is not None:
+                        running_cum_in = max(running_cum_in, int(next_raw_delta["session_cumulative_input_tokens"])) if same_sess_sub else int(next_raw_delta["session_cumulative_input_tokens"])
+                    if next_raw_delta.get("session_cumulative_cached_input_tokens") is not None:
+                        running_cum_cac = max(running_cum_cac, int(next_raw_delta["session_cumulative_cached_input_tokens"])) if same_sess_sub else int(next_raw_delta["session_cumulative_cached_input_tokens"])
+                    if next_raw_delta.get("session_cumulative_output_tokens") is not None:
+                        running_cum_out = max(running_cum_out, int(next_raw_delta["session_cumulative_output_tokens"])) if same_sess_sub else int(next_raw_delta["session_cumulative_output_tokens"])
+                if acc_in > 0 or acc_out > 0:
                     res.usage = {
                         **(dict(res.usage or {})),
-                        "input_tokens": merged_in,
-                        "cached_input_tokens": merged_cac if (prev_usage_norm.get("cached_input_tokens") is not None or next_usage_norm.get("cached_input_tokens") is not None) else None,
-                        "output_tokens": merged_out,
-                        "internal_api_calls": merged_calls,
-                        "peak_context_tokens": merged_peak,
+                        "input_tokens": acc_in,
+                        "cached_input_tokens": acc_cac if acc_has_cac else None,
+                        "output_tokens": acc_out,
+                        "total_tokens": acc_in + acc_out,
+                        "internal_api_calls": acc_calls,
+                        "peak_context_tokens": acc_peak,
+                        "turn_duration_seconds": acc_dur,
+                        "session_cumulative_input_tokens": running_cum_in or acc_in,
+                        "session_cumulative_cached_input_tokens": running_cum_cac if acc_has_cac else None,
+                        "session_cumulative_output_tokens": running_cum_out or acc_out,
+                        "usage_is_cumulative_session": False,
                     }
+                if acc_dur > 0 and isinstance(getattr(res, "accepted_config", None), dict):
+                    res.accepted_config["turn_duration_seconds"] = acc_dur
                 if prev_cmd_logs:
                     res.command_logs = prev_cmd_logs + list(getattr(res, "command_logs", None) or [])
                 if prev_chg_files:
@@ -5923,6 +6233,7 @@ class TeamOrchestrator:
                 prompt_ledger_path=prompt_ledger_path,
                 archived_session_ids=archived_session_ids,
                 worktree_info=wt_info,
+                consult_peer_usages=consult_peer_usages,
             )
             if res.final_status == "succeeded":
                 try:
@@ -6174,6 +6485,7 @@ class TeamOrchestrator:
         prompt_ledger_path: str = "",
         archived_session_ids: Optional[List[str]] = None,
         worktree_info: Optional[Dict[str, Any]] = None,
+        consult_peer_usages: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         # Normalize token & KV-cache usage outside lock
         is_ctx_overflow = bool(getattr(res, "context_overflow", False)) or is_context_overflow_error(
@@ -6183,16 +6495,26 @@ class TeamOrchestrator:
             res.context_overflow = True
             res.error_kind = "context_length_exceeded"
         pre_model_slug: Optional[str] = None
+        prev_sm_peek: Optional[Dict[str, Any]] = None
         try:
-            def _peek_model(st: Dict[str, Any]) -> Optional[str]:
+            def _peek_model_and_sm(st: Dict[str, Any]) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
                 t0 = self._find_task(st, task_id)
                 mid0 = t0["steps"][step_index]["member_id"]
-                return str((st.get("members", {}).get(mid0) or {}).get("model") or "") or None
-            pre_model_slug = self.store.read(_peek_model)
+                m_slug = str((st.get("members", {}).get(mid0) or {}).get("model") or "") or None
+                smap0 = t0.get("session_metrics") if isinstance(t0.get("session_metrics"), dict) else {}
+                sm0 = dict(smap0[res.session_id]) if (res.session_id and isinstance(smap0.get(res.session_id), dict)) else None
+                return m_slug, sm0
+            pre_model_slug, prev_sm_peek = self.store.read(_peek_model_and_sm)
         except Exception:
-            pre_model_slug = None
-        norm_usage = normalize_usage(
+            pre_model_slug, prev_sm_peek = None, None
+        raw_usage_eff = _deaccumulate_cli_usage(
             getattr(res, "usage", None),
+            prev_cum_in=int((prev_sm_peek or {}).get("session_cumulative_input_tokens") or (prev_sm_peek or {}).get("last_input_tokens") or 0),
+            prev_cum_cac=int((prev_sm_peek or {}).get("session_cumulative_cached_input_tokens") or (prev_sm_peek or {}).get("last_cached_input_tokens") or 0),
+            prev_cum_out=int((prev_sm_peek or {}).get("session_cumulative_output_tokens") or (prev_sm_peek or {}).get("last_output_tokens") or 0),
+        )
+        norm_usage = normalize_usage(
+            raw_usage_eff,
             prompt_chars=int((turn_plan or {}).get("prompt_chars") or 0),
             response_chars=len(res.response_text or res.partial_text or ""),
             model_slug=pre_model_slug,
@@ -6364,10 +6686,39 @@ class TeamOrchestrator:
                 peak_tok = int(norm_usage["peak_context_tokens"] if norm_usage.get("peak_context_tokens") is not None else in_tok)
                 cached_tok = int(norm_usage.get("cached_input_tokens") or 0)
                 out_tok = int(norm_usage["output_tokens"] if norm_usage.get("output_tokens") is not None else (norm_usage.get("estimated_output_tokens") or 0))
+                est_vis_out = int(norm_usage.get("estimated_output_tokens") or 0)
+                # v5.8.1 P1-5b: Hidden extended-thinking tokens in CLI `output_tokens` (e.g. 48K thinking vs 3K visible reply)
+                # do NOT persist into next-turn conversation context; cap retained output occupancy near visible output!
+                retained_out_tok = (
+                    min(out_tok, max(est_vis_out * 2, 2048))
+                    if (est_vis_out > 0 and out_tok > est_vis_out * 3)
+                    else out_tok
+                )
                 if norm_usage.get("usage_source") == "cli_reported" and peak_tok > 0:
-                    est_cum = max(peak_tok + out_tok, prev_est_cum + out_tok)
+                    est_cum = max(peak_tok + retained_out_tok, prev_est_cum + retained_out_tok)
                 else:
-                    est_cum = prev_est_cum + in_tok + out_tok
+                    est_cum = prev_est_cum + in_tok + retained_out_tok
+                # v5.8.1 P1-5a: Never overwrite an established real prefix hash with `"pua_passthrough"`!
+                cand_prefix = tp.get("prefix_sha256")
+                if cand_prefix == "pua_passthrough" and sm.get("prefix_sha256"):
+                    eff_prefix = sm.get("prefix_sha256")
+                else:
+                    eff_prefix = cand_prefix or sm.get("prefix_sha256")
+                sess_cum_in = int(
+                    norm_usage.get("session_cumulative_input_tokens")
+                    if norm_usage.get("session_cumulative_input_tokens") is not None
+                    else (int(sm.get("session_cumulative_input_tokens") or 0) + in_tok)
+                )
+                sess_cum_cac = int(
+                    norm_usage.get("session_cumulative_cached_input_tokens")
+                    if norm_usage.get("session_cumulative_cached_input_tokens") is not None
+                    else (int(sm.get("session_cumulative_cached_input_tokens") or 0) + cached_tok)
+                )
+                sess_cum_out = int(
+                    norm_usage.get("session_cumulative_output_tokens")
+                    if norm_usage.get("session_cumulative_output_tokens") is not None
+                    else (int(sm.get("session_cumulative_output_tokens") or 0) + out_tok)
+                )
                 sm.update(
                     {
                         "session_id": res.session_id,
@@ -6384,9 +6735,12 @@ class TeamOrchestrator:
                         "total_input_tokens": int(sm.get("total_input_tokens") or 0) + in_tok,
                         "total_cached_input_tokens": int(sm.get("total_cached_input_tokens") or 0) + cached_tok,
                         "total_output_tokens": int(sm.get("total_output_tokens") or 0) + out_tok,
+                        "session_cumulative_input_tokens": sess_cum_in,
+                        "session_cumulative_cached_input_tokens": sess_cum_cac,
+                        "session_cumulative_output_tokens": sess_cum_out,
                         "estimated_cumulative_tokens": est_cum,
                         "usage_source": norm_usage.get("usage_source", "estimated"),
-                        "prefix_sha256": tp.get("prefix_sha256") or sm.get("prefix_sha256"),
+                        "prefix_sha256": eff_prefix,
                         "session_epoch": int(step.get("session_epoch") or 0),
                         "rollover_count": int(sm.get("rollover_count") or 0) + len(ro_list),
                         "updated_at": now,
@@ -6394,22 +6748,45 @@ class TeamOrchestrator:
                 )
                 smap[res.session_id] = sm
 
-            # Update task-level aggregated Context Engine telemetry
+            # Update task-level aggregated Context Engine telemetry (including specialist @team_consult turns & accurate cache denominator!)
             cs = task.setdefault("context_stats", {})
             eff_in_tok = int(norm_usage["input_tokens"] if norm_usage.get("input_tokens") is not None else (norm_usage.get("estimated_input_tokens") or 0))
             eff_peak_tok = int(norm_usage["peak_context_tokens"] if norm_usage.get("peak_context_tokens") is not None else eff_in_tok)
+            eff_has_cac = norm_usage.get("cached_input_tokens") is not None
             eff_cached_tok = int(norm_usage.get("cached_input_tokens") or 0)
             eff_out_tok = int(norm_usage["output_tokens"] if norm_usage.get("output_tokens") is not None else (norm_usage.get("estimated_output_tokens") or 0))
-            tot_in = int(cs.get("total_input_tokens") or 0) + eff_in_tok
-            tot_cached = int(cs.get("total_cached_input_tokens") or 0) + eff_cached_tok
-            tot_out = int(cs.get("total_output_tokens") or 0) + eff_out_tok
+            extra_c_in = 0
+            extra_c_cac = 0
+            extra_c_elig = 0
+            extra_c_out = 0
+            c_list = list(consult_peer_usages or [])
+            for cu in c_list:
+                if not isinstance(cu, dict):
+                    continue
+                ci = int(cu["input_tokens"] if cu.get("input_tokens") is not None else (cu.get("estimated_input_tokens") or 0))
+                co = int(cu["output_tokens"] if cu.get("output_tokens") is not None else (cu.get("estimated_output_tokens") or 0))
+                extra_c_in += ci
+                extra_c_out += co
+                if cu.get("cached_input_tokens") is not None:
+                    extra_c_elig += ci
+                    extra_c_cac += int(cu.get("cached_input_tokens") or 0)
+            tot_in = int(cs.get("total_input_tokens") or 0) + eff_in_tok + extra_c_in
+            tot_cached = int(cs.get("total_cached_input_tokens") or 0) + eff_cached_tok + extra_c_cac
+            # v5.8.1 P2-8a: Only count turns whose provider actually reports `cached_input_tokens` in the cache-hit denominator!
+            # Prevents Antigravity calls (cached=None) from artificially dragging Codex's 93% cache hit rate down to 64%!
+            prev_cache_elig = cs.get("cache_eligible_input_tokens")
+            base_cache_elig = int(prev_cache_elig) if prev_cache_elig is not None else (int(cs.get("total_input_tokens") or 0) if int(cs.get("total_cached_input_tokens") or 0) > 0 else 0)
+            tot_cache_elig = base_cache_elig + (eff_in_tok if eff_has_cac else 0) + extra_c_elig
+            tot_out = int(cs.get("total_output_tokens") or 0) + eff_out_tok + extra_c_out
             cs["max_peak_context_tokens"] = max(int(cs.get("max_peak_context_tokens") or 0), eff_peak_tok)
             cs.update(
                 {
                     "total_input_tokens": tot_in,
                     "total_cached_input_tokens": tot_cached,
+                    "cache_eligible_input_tokens": tot_cache_elig,
                     "total_output_tokens": tot_out,
-                    "cache_hit_ratio": round(tot_cached / tot_in, 4) if tot_in > 0 else 0.0,
+                    "consult_turns_total": int(cs.get("consult_turns_total") or 0) + len(c_list),
+                    "cache_hit_ratio": round(tot_cached / tot_cache_elig, 4) if tot_cache_elig > 0 else 0.0,
                     "usage_source": (
                         "cli_reported"
                         if (norm_usage.get("usage_source") == "cli_reported" or cs.get("usage_source") == "cli_reported")
@@ -6459,12 +6836,18 @@ class TeamOrchestrator:
             mem["current_attempt_id"] = None
             if mem.get("pending_config"):
                 pc = mem["pending_config"]
+                pc_client_changed = bool(pc.get("client") and pc["client"] != mem.get("client"))
+                pc_model_changed = bool(pc.get("model") and str(pc["model"]).strip().lower() != str(mem.get("model") or "").strip().lower())
                 if pc.get("name"):
                     mem["name"] = pc["name"]
-                if pc.get("client") and pc["client"] != mem.get("client"):
+                if pc_client_changed or pc_model_changed:
                     if mem.get("session_id"):
                         mem.setdefault("session_history", []).append(mem["session_id"])
                     mem["session_id"] = None
+                    for stp_p in task.get("steps", []):
+                        if stp_p.get("member_id") == step["member_id"] and stp_p.get("status") == "pending" and stp_p.get("worker_session_id"):
+                            stp_p["worker_session_id"] = None
+                if pc_client_changed:
                     mem["client"] = pc["client"]
                 mem["role"] = pc["role"]
                 mem["model"] = pc["model"]
@@ -6488,8 +6871,8 @@ class TeamOrchestrator:
             if res.final_status == "aborted":
                 step["status"] = "aborted"
                 step["blocking_reason"] = "尝试已确认中止，保留已有输出"
-                task["status"] = "aborted"
                 task["blocking_reason"] = f"步骤 {step_index} 已中止"
+                self._refresh_task_overall_status_unlocked(st, task)
                 task["updated_at"] = now
                 return
 
@@ -6500,8 +6883,8 @@ class TeamOrchestrator:
             ):
                 step["status"] = "blocked"
                 step["blocking_reason"] = res.blocking_reason or "策略拦截 (blocked by policy)"
-                task["status"] = "blocked"
                 task["blocking_reason"] = f"步骤 {step_index} 受阻: {step['blocking_reason']}"
+                self._refresh_task_overall_status_unlocked(st, task)
                 task["updated_at"] = now
                 return
 
@@ -6512,13 +6895,12 @@ class TeamOrchestrator:
                     if se_s == "unknown_mutation":
                         step["status"] = "needs_verification"
                         step["blocking_reason"] = res.error or "上下文超限且工作区可能存在未确认写入，已暂停自动重放，请核查后继续"
-                        task["status"] = "needs_verification"
                         task["blocking_reason"] = f"步骤 {step_index} 需人工核查变更：{step['blocking_reason']}"
                     else:
                         step["status"] = "needs_ruling"
                         step["blocking_reason"] = res.error or "上下文超限（已达最大压缩换乘重试上限或触发硬预算阻断），请精简目标或点击封存换新会话"
-                        task["status"] = "needs_ruling"
                         task["blocking_reason"] = f"步骤 {step_index} 上下文预算阻断：{step['blocking_reason']}"
+                    self._refresh_task_overall_status_unlocked(st, task)
                     task["recent_events"].append(
                         {
                             "ts": now,
@@ -6662,8 +7044,8 @@ class TeamOrchestrator:
 
                 step["status"] = "failed"
                 step["blocking_reason"] = res.error or f"进程非正常退出 (code={res.exit_code})"
-                task["status"] = "failed"
                 task["blocking_reason"] = f"步骤 {step_index} 执行失败: {step['blocking_reason']}"
+                self._refresh_task_overall_status_unlocked(st, task)
                 task["updated_at"] = now
                 return
 
@@ -7083,7 +7465,9 @@ class TeamOrchestrator:
                     }
                 else:
                     chat_kind = "deliverable" if stype_done in ("synthesis", "execution") else "speech"
-                # v5.7 P0-3: Mark any pre-consult draft from this exact step as superseded so R2/Synthesis never ingest duplicate 40K drafts!
+                # v5.7 P0-3 + v5.8.1 P0-2: Mark pre-consult drafts superseded to prevent duplicate bloat,
+                # BUT if the post-consult final reply shrank to a narrow addendum (< 72% of draft), preserve unmerged
+                # cross-review sections/peer critiques/BLOCKING points in `preserved_unmerged_digest` so Host never loses them!
                 for prev_cm in task.get("chat_room") or []:
                     if (
                         prev_cm.get("step_index") == step_index
@@ -7091,6 +7475,12 @@ class TeamOrchestrator:
                         and prev_cm.get("pre_consult_draft")
                     ):
                         prev_cm["superseded_by_step_final"] = True
+                        unmerged_dig = extract_unmerged_draft_digest(
+                            str(prev_cm.get("content") or ""),
+                            str(res.response_text or ""),
+                        )
+                        if unmerged_dig:
+                            prev_cm["preserved_unmerged_digest"] = unmerged_dig
                 self._append_room_chat(
                     st, task, sender_id=step["member_id"], kind=chat_kind,
                     content=res.response_text, step_index=step_index, round_label=step.get("round_label") or step["title"]
@@ -7231,6 +7621,10 @@ class TeamOrchestrator:
             task["recent_events"].append(
                 {"ts": time.time(), "type": "task.succeeded", "summary": f"协作任务全部 {len(steps)} 个节点已圆满完成"}
             )
+        elif any(s["status"] == "running" for s in steps):
+            # v5.7.3 P0-B: Keep task status `running` while ANY sibling parallel step is still executing in-flight
+            # so neither the UI nor server restarts mistake an active parallel stage for a stopped/failed task!
+            task["status"] = "running"
         elif any(s["status"] == "awaiting_user" for s in steps):
             task["status"] = "awaiting_user"
         elif any(s["status"] == "needs_verification" for s in steps):
@@ -7241,9 +7635,13 @@ class TeamOrchestrator:
             task["status"] = "blocked"
         elif any(s["status"] == "failed" for s in steps):
             task["status"] = "failed"
+            if not task.get("blocking_reason"):
+                f_step = next((s for s in steps if s["status"] == "failed"), None)
+                if f_step:
+                    task["blocking_reason"] = f"步骤 {f_step['step_index']} 执行失败: {f_step.get('blocking_reason') or '未知错误'}"
         elif any(s["status"] == "aborted" for s in steps):
             task["status"] = "aborted"
-        elif any(s["status"] in ("running", "pending") for s in steps):
-            next_p = next((s["step_index"] for s in steps if s["status"] in ("running", "pending")), 0)
+        elif any(s["status"] == "pending" for s in steps):
+            next_p = next((s["step_index"] for s in steps if s["status"] == "pending"), 0)
             task["current_step_index"] = next_p
             task["status"] = "queued" if st.get("paused") else "running"

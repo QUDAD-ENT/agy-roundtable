@@ -1870,7 +1870,7 @@
       <div class="brand">
         <span class="brand-mark" id="brand-icon"></span>
         <span>AGY Roundtable</span>
-        <button type="button" id="btn-ver-pill" class="tag tabular" style="height:20px; min-height:20px; padding:0 6px; font-size:10.5px; cursor:pointer; border:1px solid var(--border); background:var(--surface-subtle); color:var(--text-2); margin-left:2px; flex-shrink:0;" onclick="onVersionPillClick()" title="版本与更新检查">v5.7.2</button>
+        <button type="button" id="btn-ver-pill" class="tag tabular" style="height:20px; min-height:20px; padding:0 6px; font-size:10.5px; cursor:pointer; border:1px solid var(--border); background:var(--surface-subtle); color:var(--text-2); margin-left:2px; flex-shrink:0;" onclick="onVersionPillClick()" title="版本与更新检查">v5.8.1</button>
       </div>
       <div class="v-sep"></div>
       <div class="proj-picker">
@@ -2038,14 +2038,15 @@
             <div><label id="lbl-m-role"></label><select id="add-m-role"></select></div>
             <div>
               <label id="lbl-m-client"></label>
-              <select id="add-m-client" onchange="populateClientModels('add-m-client', 'add-m-model', 'add-m-effort')">
+              <select id="add-m-client" onchange="populateClientModels('add-m-client', 'add-m-model', 'add-m-effort', null, null, 'add-m-adapt-preview')">
                 <option value="antigravity">Antigravity (Gemini / Claude)</option>
                 <option value="codex">Codex (GPT)</option>
               </select>
             </div>
-            <div><label id="lbl-m-model"></label><select id="add-m-model" onchange="syncClientEfforts('add-m-client', 'add-m-model', 'add-m-effort')"></select></div>
+            <div><label id="lbl-m-model"></label><select id="add-m-model" onchange="syncClientEfforts('add-m-client', 'add-m-model', 'add-m-effort', null, 'add-m-adapt-preview')"></select></div>
             <div><label id="lbl-m-effort"></label><select id="add-m-effort"></select></div>
           </div>
+          <div id="add-m-adapt-preview" style="margin-top:8px;"></div>
           <div class="grid-3" style="margin-top:10px;">
             <div><label id="lbl-m-spec"></label><input type="text" id="add-m-spec"></div>
             <div>
@@ -2511,7 +2512,7 @@
         qaStale: '已变更 · 待复检',
         qaBlockN: 'QA BLOCK ({n})',
         qaWarnN: 'QA 提醒 ({n})',
-        secContext: '长上下文与高阶引擎 (v5.4)',
+        secContext: '长上下文与高阶引擎',
         ctxMode: '会话策略',
         ctxModeM1: '有界原生 (M1)',
         ctxModeM2: '无状态账本 (M2)',
@@ -2957,7 +2958,7 @@
         qaStale: 'Modified · Re-verify',
         qaBlockN: 'QA BLOCK ({n})',
         qaWarnN: 'QA WARN ({n})',
-        secContext: 'Context & SOTA Engine (v5.4)',
+        secContext: 'Context & SOTA Engine',
         ctxMode: 'Session Mode',
         ctxModeM1: 'Bounded Native (M1)',
         ctxModeM2: 'Stateless Ledger (M2)',
@@ -3070,10 +3071,11 @@
       }
     };
 
-    const CLIENT_APP_VERSION = '5.7.2';
-    const CLIENT_SERVER_REV = 24;
+    const CLIENT_APP_VERSION = '5.8.1';
+    const CLIENT_SERVER_REV = 27;
     let UPDATE_INFO = null;
     let LOCAL_UPGRADE_NOTIFIED_REV = 0;
+    let LOCAL_UPGRADE_VER = '';
 
     let STATE = null;
     let CAPS = { clients: { codex: { models: [] }, antigravity: { models: [] } } };
@@ -3692,6 +3694,33 @@
       }
       if (cut > 0 && rawText[cut - 1] === '!' && rawText[cut] === '[') cut -= 1;
       let sliced = rawText.slice(0, cut);
+      // v5.8.1: Strip dangling Markdown table header / separator (0 body rows) or dangling heading at slice edge
+      const slLines = sliced.split('\n');
+      while (slLines.length > 1) {
+        const lastRaw = slLines[slLines.length - 1];
+        const last = lastRaw.trim();
+        if (!last) { slLines.pop(); continue; }
+        // Dangling table separator line `|---|---|` with no data row after it -> drop separator & its header row
+        if (/^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(last)) {
+          slLines.pop();
+          if (slLines.length > 1 && slLines[slLines.length - 1].trim().includes('|')) slLines.pop();
+          continue;
+        }
+        // Dangling single-line pipe table header with no separator/body yet
+        if (/^\|.*\|$/.test(last) && (slLines.length < 2 || !slLines[slLines.length - 2].trim().includes('|'))) {
+          slLines.pop();
+          continue;
+        }
+        // Dangling heading with no content below it
+        if (/^#{1,4}\s+/.test(last)) {
+          slLines.pop();
+          continue;
+        }
+        break;
+      }
+      if (slLines.length > 0 && slLines.join('\n').trim().length >= 80) {
+        sliced = slLines.join('\n');
+      }
       // Close any unclosed triple-backtick fence so preview never swallows following UI
       const fences = sliced.match(/^\s*```/gm);
       if (fences && (fences.length % 2 === 1)) sliced += '\n```';
@@ -4669,7 +4698,7 @@
     async function loadCapabilities(refresh = false) {
       try {
         CAPS = await api('GET', `/api/models?refresh=${refresh ? 1 : 0}`);
-        populateClientModels('add-m-client', 'add-m-model', 'add-m-effort');
+        populateClientModels('add-m-client', 'add-m-model', 'add-m-effort', null, null, 'add-m-adapt-preview');
         if (UTILS_OPEN) renderUtilsPopover();
         if (refresh) toast(LANG === 'en' ? 'CLI model catalog refreshed' : '已刷新双端官方模型列表');
       } catch (e) {
@@ -4677,25 +4706,77 @@
       }
     }
 
-    function populateClientModels(clientSelId, modelSelId, effortSelId, preferredModel, preferredEffort) {
+    function fmtWindowBadge(winTok) {
+      const n = Number(winTok || 0);
+      if (!n) return '';
+      if (n >= 1000000) return `${(n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 1)}M`;
+      return `${Math.round(n / 1000)}K`;
+    }
+
+    function pickClosestEffort(efforts, desired, fallback) {
+      if (!Array.isArray(efforts) || !efforts.length) return fallback || 'medium';
+      if (desired && efforts.includes(desired)) return desired;
+      const ladder = ['low', 'medium', 'high', 'xhigh', 'max'];
+      const idx = desired ? ladder.indexOf(desired) : -1;
+      if (idx >= 0) {
+        for (let i = idx - 1; i >= 0; i--) { if (efforts.includes(ladder[i])) return ladder[i]; }
+        for (let i = idx + 1; i < ladder.length; i++) { if (efforts.includes(ladder[i])) return ladder[i]; }
+      }
+      if (efforts.includes('high')) return 'high';
+      if (fallback && efforts.includes(fallback)) return fallback;
+      return efforts[0];
+    }
+
+    function renderModelAdaptPreview(previewElId, client, foundModel, origModel, origClient) {
+      const box = previewElId ? document.getElementById(previewElId) : null;
+      if (!box) return;
+      const prof = foundModel?.model_profile;
+      if (!prof) { box.innerHTML = ''; return; }
+      const winTxt = fmtWindowBadge(prof.window_tokens);
+      const discK = Math.round((prof.l0_discussion_budget || 0) / 1000);
+      const synK = Math.round((prof.l0_synthesis_budget || 0) / 1000);
+      const changed = Boolean(origModel && (origModel !== foundModel.slug || (origClient && origClient !== client)));
+      const srcHint = prof.window_source === 'live_cli_metadata' ? (LANG === 'en' ? 'CLI live' : 'CLI 实时') : '';
+      box.innerHTML = `
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:6px 9px; border-radius:7px; background:var(--surface-subtle); border:1px solid var(--border); font-size:11px; color:var(--text-2);">
+          <span class="tag tag-accent tabular" style="height:18px; padding:0 6px; font-size:10.5px;">🪟 ${esc(winTxt)}${srcHint ? ' · ' + esc(srcHint) : ''}</span>
+          <span class="tabular">${LANG === 'en' ? `Auto budget: Disc ${discK}K / Syn ${synK}K` : `自动适配预算：讨论 ${discK}K · 终稿 ${synK}K 字`}</span>
+          <span class="tag" style="height:18px; padding:0 6px; font-size:10px;">${esc(prof.dialect_label || prof.dialect_family)}</span>
+          ${changed ? `<span style="color:var(--warn); font-weight:500;">${LANG === 'en' ? '🔄 Switching will auto-calibrate effort, sync tag & reset stale session' : '🔄 切换后将自动适配强度、同步名称模型标签并重置旧会话'}</span>` : ''}
+        </div>
+      `;
+    }
+
+    function populateClientModels(clientSelId, modelSelId, effortSelId, preferredModel, preferredEffort, previewElId, origModel, origClient) {
       const cSel = document.getElementById(clientSelId);
       const mSel = document.getElementById(modelSelId);
       if (!cSel || !mSel) return;
+      const prevEff = preferredEffort || document.getElementById(effortSelId)?.value || null;
       const models = (CAPS.clients?.[cSel.value]?.models) || [];
-      mSel.innerHTML = models.map(m => `<option value="${esc(m.slug)}" ${m.slug === preferredModel ? 'selected' : ''}>${esc(m.display_name)}</option>`).join('')
-        || `<option value="client_default">Default</option>`;
-      syncClientEfforts(clientSelId, modelSelId, effortSelId, preferredEffort);
+      mSel.innerHTML = models.map(m => {
+        const wTag = fmtWindowBadge(m.context_window || m.model_profile?.window_tokens);
+        const label = wTag ? `${m.display_name} (${wTag})` : m.display_name;
+        return `<option value="${esc(m.slug)}" ${m.slug === preferredModel ? 'selected' : ''}>${esc(label)}</option>`;
+      }).join('') || `<option value="client_default">Default</option>`;
+      syncClientEfforts(clientSelId, modelSelId, effortSelId, prevEff, previewElId, origModel, origClient);
     }
 
-    function syncClientEfforts(clientSelId, modelSelId, effortSelId, preferredEffort) {
+    function syncClientEfforts(clientSelId, modelSelId, effortSelId, preferredEffort, previewElId, origModel, origClient) {
       const client = document.getElementById(clientSelId)?.value;
       const slug = document.getElementById(modelSelId)?.value;
       const eSel = document.getElementById(effortSelId);
       if (!eSel) return;
+      const desired = preferredEffort || eSel.value || null;
       const found = ((CAPS.clients?.[client]?.models) || []).find(x => x.slug === slug);
       const efforts = found?.supported_reasoning_efforts?.length ? found.supported_reasoning_efforts : ['medium'];
-      const chosen = (preferredEffort && efforts.includes(preferredEffort)) ? preferredEffort : (found?.default_reasoning_effort || efforts[0]);
+      const chosen = pickClosestEffort(efforts, desired, found?.default_reasoning_effort || efforts[0]);
       eSel.innerHTML = efforts.map(ef => `<option value="${esc(ef)}" ${ef === chosen ? 'selected' : ''}>${esc(ef)}</option>`).join('');
+      const prevId = previewElId || (modelSelId === 'sw-model' ? 'sw-model-adapt-preview' : (modelSelId === 'add-m-model' ? 'add-m-adapt-preview' : null));
+      const oModel = origModel !== undefined ? origModel : eSel.dataset.origModel;
+      const oClient = origClient !== undefined ? origClient : eSel.dataset.origClient;
+      if (origModel !== undefined) eSel.dataset.origModel = origModel || '';
+      if (origClient !== undefined) eSel.dataset.origClient = origClient || '';
+      renderModelAdaptPreview(prevId, client, found, oModel, oClient);
     }
 
     async function loadProjects() {
@@ -5137,6 +5218,10 @@
         else if (cm.kind === 'review') kindTag = `<span class="tag">${LANG === 'en' ? 'Review' : '审查意见'}</span>`;
         else if (cm.kind === 'fact_check') kindTag = `<span class="tag tag-accent">${svgIcon('shield', 11)}${LANG === 'en' ? 'Fact-Check' : '事实核查'}</span>`;
         else if (cm.kind === 'deliverable') kindTag = `<span class="tag tag-ok">${LANG === 'en' ? 'Synthesis' : '终稿交付'}</span>`;
+        else if (cm.kind === 'user_choice') kindTag = `<span class="tag tag-accent">${LANG === 'en' ? 'User Ruling' : '负责人拍板'}</span>`;
+        if (cm.pre_consult_draft) {
+          kindTag += `<span class="tag" style="opacity:0.85;">${esc(cm.preserved_unmerged_digest ? (LANG === 'en' ? 'Pre-Consult · Digest Preserved' : '协商前初稿 · 已保留互评') : (LANG === 'en' ? 'Pre-Consult Draft' : '协商前初稿'))}</span>`;
+        }
 
         const rawC = cm.content || '';
         const isLong = rawC.length > 900;
@@ -6187,7 +6272,7 @@
       if (ctxDeltaCnt > 0) ctxBriefParts.push(`Δ${ctxDeltaCnt}`);
       if (ctxSnapsCnt > 0) ctxBriefParts.push(`${ctxSnapsCnt} snap`);
       if (ctxRoCnt > 0) ctxBriefParts.push(`${ctxRoCnt} ro`);
-      const ctxPillLabel = ctxBriefParts.length ? `${t('ctxPillLbl')} · ${ctxBriefParts.join(' · ')}` : `${t('ctxPillLbl')} · v5.7`;
+      const ctxPillLabel = ctxBriefParts.length ? `${t('ctxPillLbl')} · ${ctxBriefParts.join(' · ')}` : `${t('ctxPillLbl')} · v${CLIENT_APP_VERSION}`;
 
       // Granular in-place live patching: while streaming events/partial text arrive, NEVER destroy completed chat/doc DOM!
       const stageStructSig = [
@@ -6728,12 +6813,12 @@
             <div class="tabular" style="font-size:14px; font-weight:600; margin-top:2px;">${fmtTok(cs.total_input_tokens)} / ${fmtTok(maxPeakTok)}</div>
           </div>
           <div style="border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:var(--surface-subtle);">
-            <div style="font-size:11px; color:var(--text-3);">${esc(t('ctxCacheHit'))}</div>
+            <div style="font-size:11px; color:var(--text-3);">${esc(t('ctxCacheHit'))}${Number(cs.cache_eligible_input_tokens || 0) > 0 && Number(cs.cache_eligible_input_tokens) < Number(cs.total_input_tokens || 0) ? ` (${fmtTok(cs.cache_eligible_input_tokens)})` : ''}</div>
             <div class="tabular" style="font-size:14px; font-weight:600; margin-top:2px; color:${cachePct >= 30 ? 'var(--ok)' : 'var(--text)'};">${cachePct}%</div>
           </div>
           <div style="border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:var(--surface-subtle);">
-            <div style="font-size:11px; color:var(--text-3);">${esc(t('ctxRollovers'))} / Delta</div>
-            <div class="tabular" style="font-size:14px; font-weight:600; margin-top:2px;">${esc(cs.rollover_count || 0)} / ${esc(cs.delta_turns || 0)}</div>
+            <div style="font-size:11px; color:var(--text-3);">${esc(t('ctxRollovers'))} / Delta${Number(cs.consult_turns_total || 0) > 0 ? ' / @' : ''}</div>
+            <div class="tabular" style="font-size:14px; font-weight:600; margin-top:2px;">${esc(cs.rollover_count || 0)} / ${esc(cs.delta_turns || 0)}${Number(cs.consult_turns_total || 0) > 0 ? ` / ${esc(cs.consult_turns_total)}` : ''}</div>
           </div>
           <div style="border:1px solid var(--border); border-radius:8px; padding:8px 10px; background:var(--surface-subtle);">
             <div style="font-size:11px; color:var(--text-3);">${esc(t('ctxMasked'))}</div>
@@ -6989,10 +7074,12 @@
       const renderModelPills = (arr) => arr.map(c => {
         const sel = ctx.tab === 'same_role' && ctx.selectedCandIdx === c._i;
         const isBound = qb && qb.client === c.client && qb.model === c.model;
+        const wBadge = fmtWindowBadge(c.context_window || c.model_profile?.window_tokens);
         return `
           <div class="seat-pill ${sel ? 'selected' : ''}" onclick="selectSeatSwapModel(${c._i})">
             <span class="tag" style="height:18px; padding:0 5px; font-size:10px;">${c.client === 'antigravity' ? 'AGY' : 'Codex'}</span>
             <span style="font-weight:${sel ? '600' : '500'};">${esc(c.display_name || c.model)}</span>
+            ${wBadge ? `<span class="tag tabular" style="height:17px; padding:0 4px; font-size:9.5px; opacity:0.85;">${esc(wBadge)}</span>` : ''}
             <span style="font-size:10.5px; color:var(--text-3);">${esc(c.reasoning_effort)}</span>
             ${isBound ? `<span class="seat-bk-hint">${esc(t('boundBackupLbl'))}</span>` : ''}
           </div>
@@ -7695,15 +7782,16 @@
         <div class="grid-2" style="margin-bottom:10px;">
           <div>
             <label>${esc(t('mClient'))}</label>
-            <select id="sw-client" onchange="populateClientModels('sw-client', 'sw-model', 'sw-effort')">
+            <select id="sw-client" onchange="populateClientModels('sw-client', 'sw-model', 'sw-effort', null, null, 'sw-model-adapt-preview', '${esc(m.model || '')}', '${esc(m.client || '')}')">
               <option value="antigravity" ${m.client === 'antigravity' ? 'selected' : ''}>Antigravity</option>
               <option value="codex" ${m.client === 'codex' ? 'selected' : ''}>Codex</option>
             </select>
           </div>
           <div><label>${esc(t('mRole'))}</label><select id="sw-role">${roleOpts}</select></div>
-          <div><label>${esc(t('mModel'))}</label><select id="sw-model" onchange="syncClientEfforts('sw-client', 'sw-model', 'sw-effort')"></select></div>
+          <div><label>${esc(t('mModel'))}</label><select id="sw-model" onchange="syncClientEfforts('sw-client', 'sw-model', 'sw-effort', null, 'sw-model-adapt-preview', '${esc(m.model || '')}', '${esc(m.client || '')}')"></select></div>
           <div><label>${esc(t('mEffort'))}</label><select id="sw-effort"></select></div>
         </div>
+        <div id="sw-model-adapt-preview" style="margin-bottom:10px;"></div>
         <div style="margin-bottom:10px;">
           <label>${esc(t('mSandbox'))}</label>
           <select id="sw-sandbox">
@@ -7730,7 +7818,7 @@
           <button class="btn btn-sm" onclick="doSwitchMember('${esc(mid)}', ${isWorking})">${esc(t('save'))}</button>
         </div>
       `, true);
-      populateClientModels('sw-client', 'sw-model', 'sw-effort', m.model, m.reasoning_effort);
+      populateClientModels('sw-client', 'sw-model', 'sw-effort', m.model, m.reasoning_effort, 'sw-model-adapt-preview', m.model, m.client);
       if (focusName) setTimeout(() => document.getElementById('sw-name')?.focus(), 40);
     }
 
@@ -8099,7 +8187,7 @@
       const newName = document.getElementById('sw-name').value.trim();
       if (!newName) return;
       try {
-        await api('POST', '/api/members/switch', {
+        const r = await api('POST', '/api/members/switch', {
           id: mid, name: newName,
           client: document.getElementById('sw-client').value,
           role: document.getElementById('sw-role').value,
@@ -8114,6 +8202,17 @@
         });
         closeModal();
         await refreshState(true);
+        const ad = r?.adaptation;
+        if (ad && (ad.model_changed || ad.client_changed) && ad.profile) {
+          const p = ad.profile;
+          const parts = [
+            `${fmtWindowBadge(p.window_tokens)} ${LANG === 'en' ? 'window' : '窗口'}`,
+            LANG === 'en' ? `Disc ${Math.round(p.l0_discussion_budget/1000)}K / Syn ${Math.round(p.l0_synthesis_budget/1000)}K` : `讨论 ${Math.round(p.l0_discussion_budget/1000)}K / 终稿 ${Math.round(p.l0_synthesis_budget/1000)}K`,
+          ];
+          if (ad.session_reset) parts.push(LANG === 'en' ? 'session reset' : '已重置旧会话');
+          if (ad.effort_adapted) parts.push(ad.effort_adapted);
+          toast(`${LANG === 'en' ? 'Auto-adapted' : '已自动适配'} ${p.model} (${parts.join(' · ')})`);
+        }
       } catch (e) { toast(t('toastFail', { err: e.message }), true); }
     }
 
@@ -8664,7 +8763,9 @@
       const hasLocalHot = LOCAL_UPGRADE_NOTIFIED_REV > CLIENT_SERVER_REV;
       const hasRemote = Boolean(UPDATE_INFO && UPDATE_INFO.has_update);
       if (hasLocalHot || hasRemote) {
-        const latestV = hasRemote ? (UPDATE_INFO.latest_version || CLIENT_APP_VERSION) : (UPDATE_INFO?.latest_version || CLIENT_APP_VERSION);
+        const latestV = hasLocalHot
+          ? (LOCAL_UPGRADE_VER || CLIENT_APP_VERSION)
+          : (UPDATE_INFO?.latest_version || CLIENT_APP_VERSION);
         el.className = 'tag tag-accent tabular';
         el.style.borderColor = 'var(--accent)';
         el.style.color = '';
@@ -8684,7 +8785,7 @@
         showVersionUpdateModal({
           current_version: CLIENT_APP_VERSION,
           current_server_rev: CLIENT_SERVER_REV,
-          latest_version: UPDATE_INFO?.latest_version || CLIENT_APP_VERSION,
+          latest_version: LOCAL_UPGRADE_VER || CLIENT_APP_VERSION,
           latest_server_rev: LOCAL_UPGRADE_NOTIFIED_REV,
           title_zh: t('verLocalUpgradeTitle'),
           title_en: t('verLocalUpgradeTitle'),
@@ -8702,24 +8803,17 @@
     }
 
     function onLocalServerUpgraded(newVer, newRev) {
-      UPDATE_INFO = {
-        ...(UPDATE_INFO || {}),
-        current_version: CLIENT_APP_VERSION,
-        current_server_rev: CLIENT_SERVER_REV,
-        latest_version: newVer || CLIENT_APP_VERSION,
-        latest_server_rev: newRev,
-        has_update: true
-      };
+      LOCAL_UPGRADE_VER = newVer || CLIENT_APP_VERSION;
       renderVersionPill();
       showVersionUpdateModal({
         current_version: CLIENT_APP_VERSION,
         current_server_rev: CLIENT_SERVER_REV,
-        latest_version: newVer || CLIENT_APP_VERSION,
+        latest_version: LOCAL_UPGRADE_VER,
         latest_server_rev: newRev,
         title_zh: t('verLocalUpgradeTitle'),
         title_en: t('verLocalUpgradeTitle'),
-        highlights_zh: [`检测到本地服务已升级至 v${newVer} (rev ${newRev})，当前打开的页面仍为老版本 v${CLIENT_APP_VERSION} (rev ${CLIENT_SERVER_REV})。`],
-        highlights_en: [`Local server upgraded to v${newVer} (rev ${newRev}) while this tab is still on older v${CLIENT_APP_VERSION} (rev ${CLIENT_SERVER_REV}).`],
+        highlights_zh: [`检测到本地服务已升级至 v${LOCAL_UPGRADE_VER} (rev ${newRev})，当前打开的页面仍为老版本 v${CLIENT_APP_VERSION} (rev ${CLIENT_SERVER_REV})。`],
+        highlights_en: [`Local server upgraded to v${LOCAL_UPGRADE_VER} (rev ${newRev}) while this tab is still on older v${CLIENT_APP_VERSION} (rev ${CLIENT_SERVER_REV}).`],
         release_url: 'https://github.com/QUDAD-ENT/agy-roundtable/releases/latest'
       }, true);
     }
